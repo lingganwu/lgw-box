@@ -24,7 +24,4 @@ panel/*.crt
 GEMINI.md
 GEMINI.zh-CN.md
 AGENTS.md
-docs
 .sisyphus
-tests
-test

@@ -97,9 +97,47 @@
   ],
   "outbounds": [
     {
+      "type": "vless",
+      "tag": "VLESS-Reality",
+      "server": "YOUR_SERVER_IP",
+      "server_port": 443,
+      "uuid": "YOUR_UUID",
+      "flow": "xtls-rprx-vision",
+      "tls": {
+        "enabled": true,
+        "server_name": "addons.mozilla.org",
+        "reality": {
+          "enabled": true,
+          "public_key": "YOUR_PUBLIC_KEY",
+          "short_id": "YOUR_SHORT_ID"
+        },
+        "utls": {
+          "enabled": true,
+          "fingerprint": "chrome"
+        }
+      }
+    },
+    {
+      "type": "hysteria2",
+      "tag": "Hysteria2-Speed",
+      "server": "YOUR_SERVER_IP",
+      "server_port": 443,
+      "password": "YOUR_PASSWORD",
+      "tls": {
+        "enabled": true,
+        "server_name": "www.bing.com",
+        "insecure": true,
+        "alpn": [
+          "h3"
+        ]
+      }
+    },
+    {
       "type": "urltest",
       "tag": "自动选择",
       "outbounds": [
+        "VLESS-Reality",
+        "Hysteria2-Speed"
       ],
       "url": "https://www.gstatic.com/generate_204",
       "interval": "3m",
@@ -110,6 +148,9 @@
       "type": "selector",
       "tag": "手动切换",
       "outbounds": [
+        "VLESS-Reality",
+        "Hysteria2-Speed",
+        "direct"
       ]
     },
     {

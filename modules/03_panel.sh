@@ -5,7 +5,17 @@ PANEL_SVC="/etc/systemd/system/lgw-box-panel.service"
 
 deploy_web_panel() {
     ensure_base_tools
-    local port="${1:-2012}"
+    # #34: 端口只留一个来源——显式传参优先，否则读 auth.json 已存端口，都没有才用 2012
+    # （之前菜单固定传 2012，服务端口变了、记录端口没变，两边分叉导致面板失联）
+    local port=""
+    if [[ -n "${1:-}" ]]; then
+        port="$1"
+    elif [[ -f "${PANEL_DIR}/auth.json" ]]; then
+        port="$(python3 -c 'import json;print(json.load(open("/etc/lgw-box/panel/auth.json")).get("port",2012))' 2>/dev/null || echo 2012)"
+    else
+        port=2012
+    fi
+    validate_port "${port}" || return 1
     local root_dir
     root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -16,8 +26,17 @@ deploy_web_panel() {
     fi
     chmod 755 "${PANEL_DIR}/server.py"
 
-    python3 "${PANEL_DIR}/server.py" --port "${port}" --init-only
-    allow_port "${port}" tcp
+    # #36: 初始化失败不再报“已启动”——查返回码、查 auth.json 是否生成
+    if ! python3 "${PANEL_DIR}/server.py" --port "${port}" --init-only; then
+        msg_err "面板初始化失败（python3 server.py --init-only 返回非 0），面板未启动。"
+        msg_err "可能原因：Python 版本过低（需 3.9+，Ubuntu 20.04 默认 3.8 请升级，python3 --version 查看）、端口 ${port} 被占用、python3 未装好。"
+        return 1
+    fi
+    if [[ ! -f "${PANEL_DIR}/auth.json" ]]; then
+        msg_err "面板初始化后未生成 ${PANEL_DIR}/auth.json，启动已停止。"
+        return 1
+    fi
+    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
 
     if [[ "${RELEASE}" == "alpine" ]]; then
         cat > /etc/init.d/lgw-box-panel <<EOF
@@ -30,7 +49,17 @@ pidfile="/var/run/lgw-box-panel.pid"
 EOF
         chmod 755 /etc/init.d/lgw-box-panel
         rc-update add lgw-box-panel default >/dev/null 2>&1 || true
-        rc-service lgw-box-panel restart
+        if ! rc-service lgw-box-panel restart; then
+            msg_err "面板服务启动失败。"
+            rc-service lgw-box-panel status 2>&1 | head -n 20
+            msg_err "出路：升级 Python 到 3.9+（python3 --version 查看）；换个端口重装；确认端口未被占用。"
+            return 1
+        fi
+        if ! rc-service lgw-box-panel status >/dev/null 2>&1; then
+            msg_err "面板服务未能进入运行状态。"
+            rc-service lgw-box-panel status 2>&1 | head -n 20
+            return 1
+        fi
     else
         cat > "${PANEL_SVC}" <<EOF
 [Unit]
@@ -50,8 +79,24 @@ LimitNOFILE=65535
 WantedBy=multi-user.target
 EOF
         systemctl daemon-reload
-        systemctl enable --now lgw-box-panel.service >/dev/null 2>&1
-        systemctl restart lgw-box-panel.service
+        if ! systemctl enable --now lgw-box-panel.service >/dev/null 2>&1; then
+            msg_err "面板服务启用失败。"
+            journalctl -u lgw-box-panel -n 20 --no-pager 2>/dev/null || true
+            msg_err "出路：升级 Python 到 3.9+（python3 --version 查看）；换个端口重装；确认端口未被占用。"
+            return 1
+        fi
+        if ! systemctl restart lgw-box-panel.service >/dev/null 2>&1; then
+            msg_err "面板服务重启失败。"
+            journalctl -u lgw-box-panel -n 20 --no-pager 2>/dev/null || true
+            return 1
+        fi
+        # #36: 确认服务确实进入 active，否则打印 journalctl 原文
+        if ! systemctl is-active --quiet lgw-box-panel.service; then
+            msg_err "面板服务未能进入 active 状态，最近日志："
+            journalctl -u lgw-box-panel -n 20 --no-pager 2>/dev/null || true
+            msg_err "出路：升级 Python 到 3.9+（python3 --version 查看）；换个端口重装；确认端口未被占用。"
+            return 1
+        fi
     fi
     msg_ok " ---> lgw-box HTTPS 网页管理面板已启动！(监听端口: TCP ${port})"
 }
@@ -110,15 +155,28 @@ manage_panel_menu() {
     echo " 0) 返回主菜单"
     read -r -p "请选择 [0-7]: " p_opt
     case "${p_opt}" in
-        1) deploy_web_panel 2012 ;;
+        1) deploy_web_panel ;;
         2) read -r -p "请输入 HTTPS 监听端口 [1024-65535]: " c_port; deploy_web_panel "${c_port:-2012}" ;;
         3)
             read -r -p "请输入新管理员用户名 [回车默认 admin]: " n_user
             read -r -s -p "请输入新密码 [回车随机生成高强度密码]: " n_pass
             echo ""
+            # #76: 弱密码警告（不拦截，按用户输入的设置）
+            if [[ -n "${n_pass}" ]]; then
+                local _weak=""
+                [[ "${#n_pass}" -lt 12 ]] && _weak="长度不足 12 位"
+                if ! [[ "${n_pass}" =~ [A-Za-z] ]] || ! [[ "${n_pass}" =~ [0-9] ]]; then
+                    _weak="${_weak:+${_weak}、}缺少字母与数字组合"
+                fi
+                if [[ -n "${_weak}" ]]; then
+                    msg_warn "密码强度较弱（${_weak}），建议 12 位以上字母+数字组合；已按你输入的密码设置。"
+                fi
+            fi
             local cur_port
             cur_port="$(python3 -c 'import json;print(json.load(open("/etc/lgw-box/panel/auth.json")).get("port",2012))' 2>/dev/null || echo 2012)"
-            python3 "${PANEL_DIR}/server.py" --port "${cur_port}" --init-user "${n_user:-admin}" --init-pass "${n_pass}" --init-only
+            # #59: 密码不走 --init-pass argv（同机用户可从 ps 读到），改走环境变量 LGW_INIT_PASS
+            # 约定：server.py 收到 LGW_INIT_PASS 时用它作 --init-pass 的值，空值表示随机生成
+            LGW_INIT_PASS="${n_pass}" python3 "${PANEL_DIR}/server.py" --port "${cur_port}" --init-user "${n_user:-admin}" --init-only
             systemctl restart lgw-box-panel.service 2>/dev/null || rc-service lgw-box-panel restart 2>/dev/null || true
             ;;
         4) replace_panel_cert_cli ;;
@@ -155,37 +213,219 @@ show_novice_guide_cli() {
     read -r -p "按回车键返回主菜单..." _
 }
 
+# #45: 从备份目录还原 install.sh / modules / server.py（更新失败时自动还原用）
+restore_lgw_box_backup() {
+    local bak_d="$1"
+    [[ -d "${bak_d}" ]] || return 1
+    cp -f "${bak_d}/install.sh" "${VA_DIR}/install.sh" 2>/dev/null || true
+    rm -f "${VA_DIR}"/modules/[0-9][0-9]_*.sh
+    cp -rf "${bak_d}/modules/"*.sh "${VA_DIR}/modules/" 2>/dev/null || true
+    cp -f "${bak_d}/server.py" "${PANEL_DIR}/server.py" 2>/dev/null || true
+    chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py" 2>/dev/null || true
+}
+
 update_lgw_box_suite() {
     local slug="${REPO_SLUG:-lingganwu/lgw-box}"
     local branch="${REPO_BRANCH:-master}"
-    local tmp_d="/tmp/lgw_box_up_$$"
-    msg_info "\n---> 正在从 GitHub (${slug}@${branch}) 在线更新 lgw-box..."
-    rm -rf "${tmp_d}" && mkdir -p "${tmp_d}"
-    if curl -fsSL "https://codeload.github.com/${slug}/tar.gz/refs/heads/${branch}" | tar -xz -C "${tmp_d}" --strip-components=1; then
-        cp -f "${tmp_d}/install.sh" "${VA_DIR}/install.sh"
-        cp -rf "${tmp_d}/modules/"*.sh "${VA_DIR}/modules/"
-        cp -f "${tmp_d}/panel/server.py" "${PANEL_DIR}/server.py"
-        [[ -f "${tmp_d}/documents/sing-box.json" ]] && cp -f "${tmp_d}/documents/sing-box.json" "${VA_DIR}/documents/sing-box.json"
-        chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py"
-        ln -sf "${VA_DIR}/install.sh" /usr/bin/lgw
-        systemctl is-active --quiet lgw-box-panel.service 2>/dev/null && systemctl restart lgw-box-panel.service
-        rm -rf "${tmp_d}"
-        msg_ok " ---> 更新完成（现有节点与面板登录密码无损保留）！请重新输入 lgw。"
-        exit 0
-    else
-        rm -rf "${tmp_d}"
-        msg_err " ---> 拉取更新失败，请检查服务器访问 GitHub 的网络连接。"
+    # #15: 随机临时目录，不再用可预测的 /tmp/lgw_box_up_$$
+    local tmp_d
+    tmp_d="$(mktemp -d "/tmp/lgw-box-up-XXXXXX")"
+    if [[ -z "${tmp_d}" || ! -d "${tmp_d}" ]]; then
+        msg_err "创建临时目录失败。"
+        return 1
     fi
+    local bak_d="${VA_DIR}/.backup/$(date +%Y%m%d-%H%M%S)"
+    msg_info "\n---> 正在从 GitHub (${slug}@${branch}) 在线更新 lgw-box..."
+    # #44: 更新前后对比 sha，相同提示已是最新
+    local new_sha old_sha
+    new_sha="$(curl -fsSL "$(github_url "https://api.github.com/repos/${slug}/commits/heads/${branch}")" 2>/dev/null | grep -o '"sha": "[a-f0-9]*"' | head -n 1 | cut -d'"' -f4 || true)"
+    old_sha="$(awk '{print $1}' "${VA_DIR}/.version" 2>/dev/null || true)"
+    if [[ -n "${new_sha}" && -n "${old_sha}" && "${new_sha}" == "${old_sha}" ]]; then
+        msg_ok " ---> 已是最新版本（${new_sha:0:12}），无需更新。"
+        rm -rf "${tmp_d}"
+        return 0
+    fi
+    # #37: 下载走镜像前缀，失败提示给出镜像出路
+    if ! curl -fsSL "$(github_url "https://codeload.github.com/${slug}/tar.gz/refs/heads/${branch}")" | tar -xz -C "${tmp_d}" --strip-components=1; then
+        msg_err " ---> 拉取更新失败，请检查服务器访问 GitHub 的网络连接。"
+        msg_warn "国内 VPS 可设置镜像后重试，例如：export GH_PROXY=https://ghproxy.com"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    # #45: 落地前预检——bash -n + python3 -m py_compile，有错就取消，不动现有文件
+    if ! bash -n "${tmp_d}/install.sh"; then
+        msg_err " ---> 更新包预检失败：install.sh 语法错误，已取消更新。"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    local _m
+    for _m in "${tmp_d}"/modules/[0-9][0-9]_*.sh; do
+        [[ -e "${_m}" ]] || continue
+        if ! bash -n "${_m}"; then
+            msg_err " ---> 更新包预检失败：$(basename "${_m}") 语法错误，已取消更新。"
+            rm -rf "${tmp_d}"
+            return 1
+        fi
+    done
+    if ! python3 -m py_compile "${tmp_d}/panel/server.py"; then
+        msg_err " ---> 更新包预检失败：panel/server.py 编译错误，已取消更新。"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    # #45: 先备份到 /etc/lgw-box/.backup/时间戳
+    mkdir -p "${bak_d}"
+    cp -f "${VA_DIR}/install.sh" "${bak_d}/" 2>/dev/null || true
+    cp -rf "${VA_DIR}/modules" "${bak_d}/" 2>/dev/null || true
+    cp -f "${PANEL_DIR}/server.py" "${bak_d}/" 2>/dev/null || true
+    msg_info " ---> 已备份当前版本到 ${bak_d}"
+    # #52: 更新前清空 modules 再拷，避免上游删除的模块文件残留
+    rm -f "${VA_DIR}"/modules/[0-9][0-9]_*.sh
+    cp -f "${tmp_d}/install.sh" "${VA_DIR}/install.sh"
+    cp -rf "${tmp_d}/modules/"*.sh "${VA_DIR}/modules/"
+    cp -f "${tmp_d}/panel/server.py" "${PANEL_DIR}/server.py"
+    [[ -f "${tmp_d}/documents/sing-box.json" ]] && cp -f "${tmp_d}/documents/sing-box.json" "${VA_DIR}/documents/sing-box.json"
+    chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py"
+    ln -sf "${VA_DIR}/install.sh" /usr/bin/lgw
+    # #44: 写新版本（commit sha + 时间）
+    printf '%s %s\n' "${new_sha:-unknown}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${VA_DIR}/.version"
+    # 重启面板（仅当之前在运行时才重启；未装面板不算失败）；失败则自动还原（#45）
+    local panel_ok=0
+    if [[ "${RELEASE}" == "alpine" ]]; then
+        if rc-service lgw-box-panel status >/dev/null 2>&1; then
+            rc-service lgw-box-panel restart >/dev/null 2>&1 || panel_ok=1
+        fi
+    else
+        if systemctl is-active --quiet lgw-box-panel.service 2>/dev/null; then
+            systemctl restart lgw-box-panel.service >/dev/null 2>&1 || panel_ok=1
+        fi
+    fi
+    if [[ "${panel_ok}" -ne 0 ]]; then
+        msg_err " ---> 面板重启失败，正在从 ${bak_d} 自动还原..."
+        restore_lgw_box_backup "${bak_d}"
+        if [[ "${RELEASE}" == "alpine" ]]; then
+            rc-service lgw-box-panel restart >/dev/null 2>&1 || true
+        else
+            systemctl restart lgw-box-panel.service >/dev/null 2>&1 || true
+        fi
+        rm -rf "${tmp_d}"
+        msg_err " ---> 更新已还原到旧版本，请检查新版本兼容性后再试。"
+        return 1
+    fi
+    # #77: 更新后按需重启 sing-box 并做 check（有配置才重启），记录新旧版本
+    local sb_old_ver sb_new_ver
+    sb_old_ver="$("${SB_BIN}" version 2>/dev/null | head -n 1 || true)"
+    if [[ -x "${SB_BIN}" && -f "${SB_CONF_DIR}/config.json" ]]; then
+        if rebuild_and_restart_singbox; then
+            sb_new_ver="$("${SB_BIN}" version 2>/dev/null | head -n 1 || true)"
+            msg_info " ---> sing-box 已重启并校验通过（${sb_old_ver:-未知} → ${sb_new_ver:-未知}）。"
+        else
+            msg_err " ---> sing-box 重启失败，正在从 ${bak_d} 自动还原..."
+            restore_lgw_box_backup "${bak_d}"
+            rebuild_and_restart_singbox || true
+            if [[ "${RELEASE}" == "alpine" ]]; then
+                rc-service lgw-box-panel restart >/dev/null 2>&1 || true
+            else
+                systemctl restart lgw-box-panel.service >/dev/null 2>&1 || true
+            fi
+            rm -rf "${tmp_d}"
+            msg_err " ---> 更新已还原到旧版本，请检查新版本兼容性后再试。"
+            return 1
+        fi
+    fi
+    rm -rf "${tmp_d}"
+    if [[ -n "${old_sha}" && -n "${new_sha}" ]]; then
+        msg_ok " ---> 更新完成（${old_sha:0:12} → ${new_sha:0:12}，现有节点与面板登录密码无损保留）！请重新输入 lgw。"
+    else
+        msg_ok " ---> 更新完成（现有节点与面板登录密码无损保留）！请重新输入 lgw。"
+    fi
+    exit 0
 }
 
 uninstall_all_lgw_box() {
-    read -r -p "确定彻底卸载 sing-box、网页管理面板及全部节点配置吗？[y/N]: " yn
-    [[ "${yn}" != "y" && "${yn}" != "Y" ]] && return 0
+    # #46: 卸载前列清单、要求输入 DELETE、提示先导出订阅
+    msg_warn "\n================ 彻底卸载 lgw-box ================"
+    echo "以下内容将被全部删除，且无法恢复："
+    echo "  - sing-box 服务与全部节点配置（${SB_CONF_DIR}）"
+    echo "  - 网页管理面板与登录账号（${PANEL_DIR}）"
+    echo "  - 全部用户订阅链接（删除后所有客户端立即断线）"
+    echo "  - 系统调优文件 /etc/sysctl.d/99-lgw-box-singbox.conf"
+    echo "  - iptables 端口跳跃规则、ufw/firewalld 放行规则"
+    echo "  - ACME 证书工具 ~/.acme.sh 及其定时续期任务"
+    echo "  - 安装目录 ${VA_DIR} 与命令 /usr/bin/lgw"
+    echo ""
+    msg_warn "如需保留订阅，请先取消：主菜单 5 → 1 导出订阅并保存好。"
+    read -r -p "确认卸载请输入 DELETE（输入其他内容取消）: " yn
+    [[ "${yn}" != "DELETE" ]] && { msg_info "已取消卸载。"; return 0; }
+    # 卸载前先收集待清理的端口（分片还在时才能读到）
+    local _ports=() _f _p _panel_port
+    for _f in "${SB_FRAG_DIR}"/*inbounds.json; do
+        [[ -e "${_f}" ]] || continue
+        while IFS= read -r _p; do
+            [[ -n "${_p}" ]] && _ports+=("${_p}")
+        done < <(jq -r '.inbounds[]?.listen_port // empty' "${_f}" 2>/dev/null)
+    done
+    _panel_port="$(python3 -c 'import json;print(json.load(open("/etc/lgw-box/panel/auth.json")).get("port",2012))' 2>/dev/null || echo "")"
+    [[ -n "${_panel_port}" ]] && _ports+=("${_panel_port}")
+    # 去重
+    local _uniq=() _seen _q
+    for _p in "${_ports[@]}"; do
+        _seen=0
+        for _q in "${_uniq[@]}"; do [[ "${_q}" == "${_p}" ]] && _seen=1 && break; done
+        [[ "${_seen}" -eq 0 ]] && _uniq+=("${_p}")
+    done
+    _ports=("${_uniq[@]}")
+
     systemctl disable --now sing-box.service lgw-box-panel.service 2>/dev/null || true
     rc-service sing-box stop 2>/dev/null || true
     rc-service lgw-box-panel stop 2>/dev/null || true
     rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/lgw-box-panel.service /etc/init.d/sing-box /etc/init.d/lgw-box-panel
     systemctl daemon-reload 2>/dev/null || true
+    # #9: 4 类残留逐项清理并回显
+    # ① sysctl BBR 调优文件
+    if [[ -f /etc/sysctl.d/99-lgw-box-singbox.conf ]]; then
+        rm -f /etc/sysctl.d/99-lgw-box-singbox.conf
+        sysctl --system >/dev/null 2>&1 || true
+        msg_ok "  [1/4] 已删除 BBR 调优文件并刷新 sysctl"
+    else
+        msg_info "  [1/4] 无 BBR 调优文件，跳过"
+    fi
+    # ② iptables 端口跳跃规则
+    if command -v iptables >/dev/null 2>&1; then
+        while iptables -t nat -L PREROUTING --line-numbers 2>/dev/null | grep -q "lgw_box_hopping"; do
+            local ln_num
+            ln_num="$(iptables -t nat -L PREROUTING --line-numbers 2>/dev/null | awk '/lgw_box_hopping/{print $1; exit}')"
+            [[ -n "${ln_num}" ]] || break
+            iptables -t nat -D PREROUTING "${ln_num}" 2>/dev/null || break
+        done
+        msg_ok "  [2/4] 已清理 iptables 端口跳跃规则"
+    else
+        msg_info "  [2/4] 未检测到 iptables，跳过"
+    fi
+    # ③ .acme.sh 及其 cron
+    if [[ -d "$HOME/.acme.sh" ]]; then
+        "$HOME/.acme.sh/acme.sh" --uninstall >/dev/null 2>&1 || true
+        rm -rf "$HOME/.acme.sh"
+        msg_ok "  [3/4] 已删除 acme.sh 及其定时续期任务"
+    else
+        msg_info "  [3/4] 未安装 acme.sh，跳过"
+    fi
+    # ④ ufw/firewalld 放行规则（按上面收集的端口反删）
+    if [[ "${#_ports[@]}" -gt 0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
+        for _p in "${_ports[@]}"; do
+            ufw --force delete allow "${_p}/tcp" >/dev/null 2>&1 || true
+            ufw --force delete allow "${_p}/udp" >/dev/null 2>&1 || true
+        done
+        msg_ok "  [4/4] 已清理 ufw 放行规则（端口：${_ports[*]}）"
+    elif [[ "${#_ports[@]}" -gt 0 ]] && command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        for _p in "${_ports[@]}"; do
+            firewall-cmd --zone=public --remove-port="${_p}/tcp" --permanent >/dev/null 2>&1 || true
+            firewall-cmd --zone=public --remove-port="${_p}/udp" --permanent >/dev/null 2>&1 || true
+        done
+        firewall-cmd --reload >/dev/null 2>&1 || true
+        msg_ok "  [4/4] 已清理 firewalld 放行规则（端口：${_ports[*]}）"
+    else
+        msg_info "  [4/4] 未检测到启用的 ufw/firewalld 或无待清理端口，跳过"
+    fi
     rm -rf "${VA_DIR}" /usr/bin/lgw /usr/sbin/lgw
     msg_ok " ---> lgw-box 管理套件与全部组件已彻底卸载干净。"
     exit 0

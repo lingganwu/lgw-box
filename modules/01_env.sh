@@ -14,6 +14,138 @@ msg_ok()   { echo -e "\033[32m$1\033[0m"; }
 msg_warn() { echo -e "\033[33m$1\033[0m"; }
 msg_err()  { echo -e "\033[31m$1\033[0m"; }
 
+# 版本比较：version_ge A B，A >= B 返回 0（纯 bash，不依赖 sort -V）
+version_ge() {
+    local a="$1" b="$2"
+    local -a av bv
+    IFS='.' read -r -a av <<< "${a}"
+    IFS='.' read -r -a bv <<< "${b}"
+    local i
+    for i in 0 1 2; do
+        local x="${av[$i]:-0}" y="${bv[$i]:-0}"
+        x="${x%%[^0-9]*}"; y="${y%%[^0-9]*}"
+        x="${x:-0}"; y="${y:-0}"
+        if (( 10#${x} > 10#${y} )); then return 0; fi
+        if (( 10#${x} < 10#${y} )); then return 1; fi
+    done
+    return 0
+}
+
+# 端口校验（#5）：1-65535 的整数；合法返回 0，否则打印错误返回 1
+validate_port() {
+    local p="${1:-}"
+    if ! [[ "${p}" =~ ^[0-9]+$ ]] || [[ "${p}" -lt 1 || "${p}" -gt 65535 ]]; then
+        msg_err "端口不合法：${p}，须为 1-65535 的整数。"
+        return 1
+    fi
+    return 0
+}
+
+# SNI 校验（#55）：域名格式；合法返回 0，否则返回 1
+# 拒绝纯 IP（Reality 要求目标站支持 TLS1.3 且国内可直连，IP 当 SNI 无意义）
+validate_sni() {
+    local s="${1:-}"
+    if [[ "${s}" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        return 1
+    fi
+    if [[ "${s}" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]; then
+        return 0
+    fi
+    return 1
+}
+
+# F12: 端口监听检测（ss → netstat → /proc/net/* 兜底）；返回 0=在监听，1=未监听
+# proto: tcp|udp|both（默认 tcp）
+port_listening() {
+    local port="$1" proto="${2:-tcp}"
+    local hex
+    hex="$(printf '%04X' "${port}")"
+    if command -v ss >/dev/null 2>&1; then
+        if [[ "${proto}" == "udp" ]]; then
+            ss -lnu 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        elif [[ "${proto}" == "both" ]]; then
+            ss -lntu 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        else
+            ss -lnt 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        fi
+        return 1
+    fi
+    if command -v netstat >/dev/null 2>&1; then
+        if [[ "${proto}" == "udp" ]]; then
+            netstat -lnu 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        elif [[ "${proto}" == "both" ]]; then
+            netstat -lntu 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        else
+            netstat -lnt 2>/dev/null | grep -q ":${port}[[:space:]]" && return 0
+        fi
+        return 1
+    fi
+    # /proc/net 兜底：TCP 看 state 0A（LISTEN），UDP 只要绑定即算监听
+    local f
+    if [[ "${proto}" != "udp" ]]; then
+        for f in /proc/net/tcp /proc/net/tcp6; do
+            [[ -r "${f}" ]] || continue
+            awk -v p=":${hex}" '$2 ~ p"$" && $4 == "0A" {found=1} END {exit !found}' "${f}" 2>/dev/null && return 0
+        done
+    fi
+    if [[ "${proto}" != "tcp" ]]; then
+        for f in /proc/net/udp /proc/net/udp6; do
+            [[ -r "${f}" ]] || continue
+            awk -v p=":${hex}" '$2 ~ p"$" {found=1} END {exit !found}' "${f}" 2>/dev/null && return 0
+        done
+    fi
+    return 1
+}
+
+# F12: 查占用端口的进程（ss -p）；输出如 sing-box(PID 1234)，查不到返回 1
+port_listener_info() {
+    local port="$1" proto="${2:-tcp}"
+    command -v ss >/dev/null 2>&1 || return 1
+    local line m pname pid
+    if [[ "${proto}" == "udp" ]]; then
+        line="$(ss -lnup 2>/dev/null | grep ":${port}[[:space:]]" | head -n 1 || true)"
+    else
+        line="$(ss -lntp 2>/dev/null | grep ":${port}[[:space:]]" | head -n 1 || true)"
+    fi
+    [[ -z "${line}" ]] && return 1
+    m="$(printf '%s' "${line}" | grep -oE '"[^"]+",pid=[0-9]+' | head -n 1 || true)"
+    [[ -z "${m}" ]] && return 1
+    pname="$(printf '%s' "${m}" | cut -d'"' -f2)"
+    pid="$(printf '%s' "${m}" | grep -oE '[0-9]+$')"
+    echo "${pname}(PID ${pid})"
+    return 0
+}
+
+# F12: 系统进程端口占用检测；被占用时报错返回 1，空闲返回 0
+check_port_system() {
+    local port="$1" proto="${2:-tcp}"
+    if port_listening "${port}" "${proto}"; then
+        local who
+        who="$(port_listener_info "${port}" "${proto}" 2>/dev/null || true)"
+        if [[ -n "${who}" ]]; then
+            msg_err "端口 ${port} 已被系统进程占用（${who}），请换一个端口。"
+        else
+            msg_err "端口 ${port} 已被系统进程占用，请换一个端口。"
+        fi
+        return 1
+    fi
+    return 0
+}
+
+# GitHub 镜像前缀（#37）：install.sh 已定义时不再重复定义
+if ! declare -F github_url >/dev/null 2>&1; then
+github_url() {
+    local u="$1"
+    local proxy="${GH_PROXY:-${GH_MIRROR:-}}"
+    if [[ -n "${proxy}" ]]; then
+        proxy="${proxy%/}"
+        echo "${proxy}/${u}"
+    else
+        echo "${u}"
+    fi
+}
+fi
+
 check_root_and_os() {
     if [[ "$(id -u)" -ne 0 ]]; then
         msg_err "错误：请使用 root 用户运行本脚本（可执行 sudo -i 切换）！"
@@ -40,6 +172,21 @@ check_root_and_os() {
         exit 1
     fi
 
+    # #75: 版本下限校验（README 宣称 Debian 11+ / Ubuntu 20.04+，之前只看 ID 不看版本）
+    local min_ver=""
+    case "${RELEASE}" in
+        debian) min_ver="11" ;;
+        ubuntu) min_ver="20.04" ;;
+        centos) min_ver="8" ;;
+    esac
+    if [[ -n "${min_ver}" ]]; then
+        local cur_ver="${VERSION_ID:-0}"
+        if ! version_ge "${cur_ver}" "${min_ver}"; then
+            msg_err "当前系统版本 ${ID:-未知} ${cur_ver} 低于最低要求（${RELEASE} ${min_ver}+），请升级系统后重试。"
+            exit 1
+        fi
+    fi
+
     case "$(uname -m)" in
         x86_64|amd64)   SB_ARCH="linux-amd64" ;;
         aarch64|arm64)  SB_ARCH="linux-arm64" ;;
@@ -49,6 +196,8 @@ check_root_and_os() {
 
 ensure_base_tools() {
     mkdir -p "${SB_FRAG_DIR}" "${TLS_DIR}" "${PANEL_DIR}"
+    # #19: 凭证目录收紧为 700（分片/证书/面板目录）
+    chmod 700 "${SB_FRAG_DIR}" "${TLS_DIR}" "${PANEL_DIR}" "${SB_CONF_DIR}" 2>/dev/null || true
     local missing=0
     for cmd in curl tar jq openssl python3; do
         command -v "${cmd}" >/dev/null 2>&1 || missing=1
@@ -56,8 +205,21 @@ ensure_base_tools() {
     if [[ "${missing}" -eq 1 ]]; then
         msg_info "---> 正在安装基础运行工具 (curl / tar / jq / openssl / python3)..."
         ${PKG_UPDATE} >/dev/null 2>&1 || true
-        ${PKG_INSTALL} curl tar jq openssl python3 ca-certificates socat cron >/dev/null 2>&1 || \
-        ${PKG_INSTALL} curl tar jq openssl python3 ca-certificates socat >/dev/null 2>&1
+        # #80: cron 包名按系统区分（Alpine 没有 cron 包，用 dcron；busybox 自带 crond 时不装）
+        local cron_pkg="cron"
+        if [[ "${RELEASE}" == "alpine" ]]; then
+            if command -v crond >/dev/null 2>&1; then
+                cron_pkg=""
+            else
+                cron_pkg="dcron"
+            fi
+        fi
+        if [[ -n "${cron_pkg}" ]]; then
+            ${PKG_INSTALL} curl tar jq openssl python3 ca-certificates socat "${cron_pkg}" >/dev/null 2>&1 || \
+            ${PKG_INSTALL} curl tar jq openssl python3 ca-certificates socat >/dev/null 2>&1
+        else
+            ${PKG_INSTALL} curl tar jq openssl python3 ca-certificates socat >/dev/null 2>&1
+        fi
     fi
 }
 
@@ -70,14 +232,47 @@ get_public_ip() {
 }
 
 allow_port() {
+    # 返回真实状态（#29）：0 = 已放行或无防火墙管理器可管；1 = 管理器存在但命令失败
     local port="$1"
     local proto="${2:-tcp}"
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
-        ufw allow "${port}/${proto}" >/dev/null 2>&1 || true
+        ufw allow "${port}/${proto}" >/dev/null 2>&1
+        return $?
     elif command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
-        firewall-cmd --zone=public --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
+        firewall-cmd --zone=public --add-port="${port}/${proto}" --permanent >/dev/null 2>&1 || return 1
+        firewall-cmd --reload >/dev/null 2>&1
+        return $?
     fi
+    # F10: ufw/firewalld 都不存在时，兜底 iptables / nftables（只加规则，不建表建链，不动默认策略）
+    if command -v iptables >/dev/null 2>&1; then
+        if iptables -C INPUT -p "${proto}" --dport "${port}" -j ACCEPT >/dev/null 2>&1; then
+            return 0
+        fi
+        iptables -I INPUT -p "${proto}" --dport "${port}" -j ACCEPT >/dev/null 2>&1
+        return $?
+    fi
+    if command -v nft >/dev/null 2>&1; then
+        local nft_port="${port//:/-}"
+        # 无任何规则集 = 未启用 nft 防火墙，无需放行
+        if [[ -z "$(nft list ruleset 2>/dev/null)" ]]; then
+            return 0
+        fi
+        # 只往已有的 filter input 链里加规则；没有可用链时返回失败，让调用方明说（不静默建链，避免绕过现有防火墙）
+        local -a chain_spec=()
+        if nft list chain inet filter input >/dev/null 2>&1; then
+            chain_spec=(inet filter input)
+        elif nft list chain ip filter input >/dev/null 2>&1; then
+            chain_spec=(ip filter input)
+        else
+            return 1
+        fi
+        if nft list chain "${chain_spec[@]}" 2>/dev/null | grep -q "${proto} dport ${nft_port} accept"; then
+            return 0
+        fi
+        nft add rule "${chain_spec[@]}" "${proto}" dport "${nft_port}" accept >/dev/null 2>&1
+        return $?
+    fi
+    return 0
 }
 
 ensure_self_signed_cert() {
@@ -112,7 +307,17 @@ net.ipv4.tcp_slow_start_after_idle = 0
 net.core.somaxconn = 8192
 EOF
     sysctl --system >/dev/null 2>&1 || sysctl -p "${conf}" >/dev/null 2>&1 || true
-    msg_ok " ---> 调优已生效！当前拥塞算法: $(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null) | 最大缓冲: $(sysctl -n net.core.rmem_max 2>/dev/null) bytes"
+    # #28: 查实际应用结果再报成功，不再无条件打印“调优已生效”
+    local cur_cc cur_rmem
+    cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
+    cur_rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || true)"
+    if [[ "${cur_cc}" == "bbr" && "${cur_rmem}" == "33554432" ]]; then
+        msg_ok " ---> 调优已生效！当前拥塞算法: ${cur_cc} | 最大缓冲: ${cur_rmem} bytes"
+        return 0
+    fi
+    msg_warn " ---> 调优未完全生效（当前拥塞算法: ${cur_cc:-未知}，最大缓冲: ${cur_rmem:-未知}）。"
+    msg_warn "     可能原因：内核不支持 BBR（需 Linux 4.9+）或容器环境限制；请检查内核版本后重试。"
+    return 1
 }
 
 issue_acme_domain_cert() {
@@ -124,7 +329,10 @@ issue_acme_domain_cert() {
 
     if [[ ! -f "$HOME/.acme.sh/acme.sh" ]]; then
         msg_info "---> 正在安装 acme.sh..."
-        curl -fsSL https://get.acme.sh | sh -s email="admin@${domain}" >/dev/null 2>&1
+        if ! curl -fsSL https://get.acme.sh | sh -s email="admin@${domain}" >/dev/null 2>&1; then
+            msg_err "安装 acme.sh 失败，请检查服务器访问 get.acme.sh 的网络。"
+            return 1
+        fi
     fi
 
     echo " 1) 80 端口 HTTP 验证 (需云安全组放行 TCP 80 端口且关闭 CF 小云朵)"
@@ -133,19 +341,58 @@ issue_acme_domain_cert() {
 
     mkdir -p "${TLS_DIR}"
     if [[ "${acme_mode}" == "2" ]]; then
-        read -r -p "请输入 Cloudflare API Token: " cf_token
+        # #13: Token 输入不回显
+        read -r -s -p "请输入 Cloudflare API Token: " cf_token
+        echo ""
         [[ -z "${cf_token}" ]] && { msg_err "Token 不能为空"; return 1; }
-        CF_Token="${cf_token}" "$HOME/.acme.sh/acme.sh" --issue --dns dns_cf -d "${domain}" -k ec-256 --server letsencrypt
+        # #22: 每步查退出码，失败即停并报错
+        if ! CF_Token="${cf_token}" "$HOME/.acme.sh/acme.sh" --issue --dns dns_cf -d "${domain}" -k ec-256 --server letsencrypt; then
+            msg_err "ACME 签发失败：请检查域名解析是否生效、Cloudflare Token 权限是否足够（需 Zone:DNS:Edit）。"
+            return 1
+        fi
     else
         allow_port 80 tcp
-        "$HOME/.acme.sh/acme.sh" --issue -d "${domain}" --standalone -k ec-256 --server letsencrypt
+        if ! "$HOME/.acme.sh/acme.sh" --issue -d "${domain}" --standalone -k ec-256 --server letsencrypt; then
+            msg_err "ACME 签发失败：请检查 80 端口是否放行、域名是否解析到本机。"
+            return 1
+        fi
     fi
 
-    "$HOME/.acme.sh/acme.sh" --installcert -d "${domain}" \
+    # #61: 续期钩子——证书内联进 config.json，续期后必须重建配置并重启 sing-box 否则旧证书继续生效
+    cat > "${VA_DIR}/reload-cert.sh" <<'EOS'
+#!/usr/bin/env bash
+# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）
+SB_BIN="/etc/lgw-box/sing-box/sing-box"
+SB_CONF_DIR="/etc/lgw-box/sing-box/conf"
+SB_FRAG_DIR="${SB_CONF_DIR}/config"
+set -e
+"${SB_BIN}" merge config.tmp.json -C "${SB_FRAG_DIR}" -D "${SB_CONF_DIR}"
+"${SB_BIN}" check -c "${SB_CONF_DIR}/config.tmp.json" -D "${SB_CONF_DIR}"
+mv -f "${SB_CONF_DIR}/config.tmp.json" "${SB_CONF_DIR}/config.json"
+chmod 600 "${SB_CONF_DIR}/config.json"
+if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box 2>/dev/null; then
+    systemctl restart sing-box
+elif command -v rc-service >/dev/null 2>&1; then
+    rc-service sing-box restart
+fi
+EOS
+    chmod 755 "${VA_DIR}/reload-cert.sh"
+
+    if ! "$HOME/.acme.sh/acme.sh" --installcert -d "${domain}" \
         --fullchainpath "${TLS_DIR}/${domain}.crt" \
-        --keypath "${TLS_DIR}/${domain}.key" --ecc
+        --keypath "${TLS_DIR}/${domain}.key" --ecc \
+        --reloadcmd "${VA_DIR}/reload-cert.sh"; then
+        msg_err "安装证书失败：--installcert 未成功，请检查 acme.sh 输出。"
+        return 1
+    fi
+    # #22: 校验生成的证书存在且可读，不再无条件报成功
+    if [[ ! -s "${TLS_DIR}/${domain}.crt" ]] || ! openssl x509 -in "${TLS_DIR}/${domain}.crt" -noout >/dev/null 2>&1; then
+        msg_err "证书文件未生成或无法读取，签发未成功。"
+        return 1
+    fi
     chmod 600 "${TLS_DIR}/${domain}.key"
     msg_ok " ---> 域名证书签发成功：${TLS_DIR}/${domain}.crt"
+    msg_info "下一步：证书已可用于新节点（部署时会自动选用）；已有节点需重新部署才会用上新证书；续期后会自动重建配置并重启 sing-box。"
 }
 
 configure_port_hopping() {
@@ -173,8 +420,14 @@ configure_port_hopping() {
             msg_err "起始端口 ${s_port} 不能大于结束端口 ${e_port}。"
             return 1
         fi
-        iptables -t nat -A PREROUTING -p udp --dport "${s_port}:${e_port}" -m comment --comment "lgw_box_hopping" -j DNAT --to-destination ":${dst_port}"
-        allow_port "${s_port}:${e_port}" udp
+        # #29: 查 iptables 返回码再报成功；防火墙放行也查，失败要明说
+        if ! iptables -t nat -A PREROUTING -p udp --dport "${s_port}:${e_port}" -m comment --comment "lgw_box_hopping" -j DNAT --to-destination ":${dst_port}"; then
+            msg_err "添加端口跳跃规则失败，请确认 iptables 可用且有权限。"
+            return 1
+        fi
+        if ! allow_port "${s_port}:${e_port}" udp; then
+            msg_warn "端口跳跃规则已添加，但防火墙放行失败，请手动放行 UDP ${s_port}-${e_port}。"
+        fi
         msg_ok " ---> 已添加 UDP 端口跳跃: ${s_port}-${e_port} -> ${dst_port}"
     elif [[ "${ph_opt}" == "2" ]]; then
         while iptables -t nat -L PREROUTING --line-numbers | grep -q "lgw_box_hopping"; do
