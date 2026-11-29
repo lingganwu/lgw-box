@@ -2857,7 +2857,7 @@ async function copyAllBase64(){
   if(!allUris.length)return msg('当前还没有节点，请先在指南卡片点击「一键部署 Reality」');
   // 复制前二次校验（#41）：公网 IP 拿不到时链接里是 YOUR_SERVER_IP，须提醒手动改主机名
   if(window._pubIpFailed && !confirm('公网 IP 获取失败，链接里还是 YOUR_SERVER_IP，导入后需手动改主机名。仍要复制吗？'))return;
-  const b64=btoa(unescape(encodeURIComponent(allUris.join('\n'))));
+  const b64=btoa(unescape(encodeURIComponent(allUris.join('\\n'))));
   await cp(b64,'已复制整机分享内容！打开 v2rayN / FlClash / Karing / Shadowrocket 直接粘贴导入即可（节点变更后需重新复制导入，不会自动同步）');
 }
 function readLocalFile(input,targetId){
