@@ -131,6 +131,9 @@ ensure_sb_base_json() {
     # F3+F4：00_base.json 每次调用都确保包含默认防滥用规则（25 端口、私有 IP）+
     # SRS 规则集 + 国内外分离 DNS；已有文件做加法合并（按 tag 去重），不删用户手动补充项；
     # 缺失文件从种子生成。final/strategy/resolver 只在缺失时补默认值，不覆盖用户自定义。
+    # P0 流量统计（T20261129-033）：同时确保 experimental.clash_api.external_controller
+    # 为 127.0.0.1:9090，面板流量统计靠它出数据；只定这一个字段，不动 secret/default_mode
+    #（面板端自己会补，互不覆盖）。
     command -v jq >/dev/null 2>&1 || { msg_err "缺少 jq，无法生成基础配置。"; return 1; }
     local u_cn u_ncn u_ipcn u_ippriv
     u_cn="$(github_url "https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs")"
@@ -162,6 +165,7 @@ def upsert($arr; $item; $key): [$arr[] | select(.[$key] != $item[$key])] + [$ite
 | .route.default_domain_resolver //= "local"
 | .route.rules = (if ([.route.rules[]? | select(.port == 25 and .action == "reject")] | length) == 0 then (.route.rules // []) + [{port:25, action:"reject"}] else .route.rules end)
 | .route.rules = (if ([.route.rules[]? | select(.ip_is_private == true and .action == "reject")] | length) == 0 then .route.rules + [{ip_is_private:true, action:"reject"}] else .route.rules end)
+| .experimental.clash_api.external_controller = "127.0.0.1:9090"
 ')"; then
         msg_err "基础配置 00_base.json 升级失败（jq 处理出错），保持原文件不变。"
         return 1

@@ -603,6 +603,205 @@ def get_panel_mode() -> dict:
     return {"use_https": bool(auth.get("use_https", True)), "port": auth.get("port", 2012)}
 
 
+def change_admin_password(old_password: str, new_password: str, new_username: str = None) -> tuple[bool, str]:
+    """改管理员密码/用户名（T20261129-033 P1）：
+    验旧密码 → 新盐 + 新哈希 + 轮换 secret_key（旧会话立即失效，须用新密码重新登录）。"""
+    try:
+        auth = load_auth()
+    except Exception as exc:
+        return False, f"读取鉴权配置失败：{exc}"
+    if not hmac.compare_digest(pbkdf2_hash(old_password or "", auth["salt"]), auth["password_hash"]):
+        return False, "旧密码不正确"
+    new_password = (new_password or "").strip()
+    if len(new_password) < 8:
+        return False, "新密码至少 8 位"
+    _new_user = None
+    if new_username is not None:
+        _new_user = new_username.strip()
+        if _new_user and not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", _new_user):
+            return False, "用户名仅限字母/数字/下划线/点/连字符，1-64 位"
+    auth["salt"] = secrets.token_hex(16)
+    auth["password_hash"] = pbkdf2_hash(new_password, auth["salt"])
+    auth["secret_key"] = secrets.token_hex(32)
+    if _new_user:
+        auth["username"] = _new_user
+    try:
+        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+        os.chmod(AUTH_FILE, 0o600)
+    except Exception as exc:
+        return False, f"写入鉴权配置失败：{exc}"
+    warn = _password_weak(new_password)
+    tail = f"（提醒：{warn}）" if warn else ""
+    return True, ("密码已修改" + (f"，用户名已改为 {auth['username']}") +
+                  f"，旧密码与旧会话立即失效，请用新密码重新登录{tail}")
+
+
+def _panel_service_active() -> bool:
+    """面板是否以 systemd/OpenRC 服务方式运行（set_panel_mode 同款判断）。"""
+    try:
+        r = subprocess.run(["systemctl", "is-active", "--quiet", "lgw-box-panel.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        if r.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        r = subprocess.run(["rc-service", "lgw-box-panel", "status"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def _restart_panel_service():
+    """后台线程重启面板服务（systemd 优先，OpenRC 兜底）。"""
+    def _run():
+        time.sleep(0.8)
+        try:
+            subprocess.run(["systemctl", "restart", "lgw-box-panel.service"],
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+        except Exception:
+            try:
+                subprocess.run(["rc-service", "lgw-box-panel", "restart"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            except Exception:
+                pass
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _rewrite_service_port(port: int) -> str:
+    """把面板服务启动命令里的 --port 改成新端口（T20261129-033 P1，F25 防分叉关键）：
+    systemd 单元与 OpenRC 脚本都把端口写死在启动命令里，只改 auth.json 不改它们，
+    重启后服务仍监听旧端口、auth.json 却记新端口——正是 F25 分叉。改端口必须三处同步：
+    auth.json + 服务启动命令 + 重启。返回改动说明（空串表示无服务文件可改）。"""
+    notes = []
+    svc = Path("/etc/systemd/system/lgw-box-panel.service")
+    if svc.is_file():
+        try:
+            txt = svc.read_text(encoding="utf-8")
+            new_txt, n = re.subn(r"(--port\s+)\d+", r"\g<1>" + str(port), txt)
+            if n:
+                svc.write_text(new_txt, encoding="utf-8")
+                subprocess.run(["systemctl", "daemon-reload"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+                notes.append("systemd 单元已同步")
+            else:
+                notes.append("systemd 单元无 --port 可改（已按 auth.json 启动）")
+        except Exception as exc:
+            return f"改写 systemd 单元失败：{exc}"
+    rc = Path("/etc/init.d/lgw-box-panel")
+    if rc.is_file():
+        try:
+            txt = rc.read_text(encoding="utf-8")
+            new_txt, n = re.subn(r"(--port\s+)\d+", r"\g<1>" + str(port), txt)
+            if n:
+                rc.write_text(new_txt, encoding="utf-8")
+                notes.append("OpenRC 脚本已同步")
+        except Exception as exc:
+            return f"改写 OpenRC 脚本失败：{exc}"
+    return "；".join(notes)
+
+
+def set_panel_port(port) -> tuple[bool, str]:
+    """改面板端口（T20261129-033 P1）：auth.json + 服务启动命令 + 重启三步一体，绝不分叉（F25）。
+    服务启动时 --port 优先于 auth.json，所以必须先改服务文件再重启，否则重启后仍是旧端口。"""
+    try:
+        port = int(port)
+    except Exception:
+        return False, "端口须为 1-65535 的数字"
+    if not (1 <= port <= 65535):
+        return False, "端口须在 1-65535 之间"
+    if port == 9090:
+        return False, "端口 9090 已被 clash_api 占用，请换一个端口"
+    try:
+        auth = load_auth()
+    except Exception as exc:
+        return False, f"读取鉴权配置失败：{exc}"
+    old_port = auth.get("port", 2012)
+    if port == old_port:
+        return True, f"面板端口已是 {port}，无需更改"
+    if _port_listening(port, "tcp"):
+        return False, f"端口 {port} 已被占用（有进程在监听），请换一个端口"
+    # 已配置给节点的端口也不能抢
+    frag_ports = set()
+    try:
+        if SB_FRAG_DIR.is_dir():
+            for jf in SB_FRAG_DIR.glob("*.json"):
+                try:
+                    doc = json.loads(jf.read_text(encoding="utf-8"))
+                except Exception:
+                    continue
+                for ib in doc.get("inbounds", []) or []:
+                    if isinstance(ib.get("listen_port"), int):
+                        frag_ports.add(ib["listen_port"])
+    except Exception:
+        pass
+    if port in frag_ports:
+        return False, f"端口 {port} 已被节点占用（分片配置），请换一个端口"
+    auth["port"] = port
+    try:
+        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+        os.chmod(AUTH_FILE, 0o600)
+    except Exception as exc:
+        return False, f"写入鉴权配置失败：{exc}"
+    scheme = "https" if auth.get("use_https", True) else "http"
+    # 先同步服务启动命令（无论服务当前是否在运行——服务文件存在就必须跟 auth.json 一致，
+    # 否则服务停着时改端口、下次启动仍是旧端口，F25 分叉重现）
+    svc_note = _rewrite_service_port(port)
+    if svc_note.startswith("改写") and "失败" in svc_note:
+        return False, f"auth.json 已写入新端口 {port}，但{svc_note}；服务未重启，当前仍监听旧端口 {old_port}，请 SSH 手动修服务文件后重启。"
+    if not _panel_service_active():
+        return True, (f"端口已写入 auth.json（{old_port} → {port}）{('，' + svc_note) if svc_note else ''}，"
+                      f"但面板不是以服务方式运行，未自动重启；"
+                      f"请手动重启面板进程后用 {scheme}://服务器IP:{port}/ 打开。")
+    _restart_panel_service()
+    return True, (f"端口已改为 {port}（auth.json 与服务启动命令已同步{('，' + svc_note) if svc_note else ''}），"
+                  f"面板正在重启，请稍候用 {scheme}://服务器IP:{port}/ 重新打开；"
+                  f"若 10 秒后仍打不开，请在终端执行 systemctl restart lgw-box-panel。")
+
+
+def get_bbr_status() -> dict:
+    """当前拥塞控制与 BBR 开关状态。"""
+    cur = ""
+    try:
+        cur = subprocess.run(["sysctl", "-n", "net.ipv4.tcp_congestion_control"],
+                             capture_output=True, text=True, timeout=4).stdout.strip()
+    except Exception:
+        pass
+    if not cur:
+        try:
+            cur = Path("/proc/sys/net/ipv4/tcp_congestion_control").read_text().strip()
+        except Exception:
+            cur = "unknown"
+    enabled = (cur == "bbr") and BBR_SYSCTL_CONF.is_file()
+    return {"enabled": enabled, "current": cur}
+
+
+def set_bbr(enabled: bool) -> tuple[bool, str]:
+    """BBR 开关（T20261129-033 P1）：开 = 写 sysctl 配置并应用（与 CLI 同一套）；
+    关 = 删配置并切回 cubic + 默认队列。"""
+    if enabled:
+        ok, note = apply_bbr_and_buffers()
+        if not ok:
+            return False, f"BBR 开启失败：{note}"
+        return True, f"BBR 已开启，当前拥塞控制：{note}"
+    try:
+        if BBR_SYSCTL_CONF.is_file():
+            BBR_SYSCTL_CONF.unlink()
+    except Exception as exc:
+        return False, f"删除 BBR 配置失败：{exc}"
+    try:
+        subprocess.run(["sysctl", "-w", "net.ipv4.tcp_congestion_control=cubic"],
+                       capture_output=True, text=True, timeout=5)
+        subprocess.run(["sysctl", "-w", "net.core.default_qdisc=pfifo_fast"],
+                       capture_output=True, text=True, timeout=5)
+        cur = subprocess.run(["sysctl", "-n", "net.ipv4.tcp_congestion_control"],
+                             capture_output=True, text=True, timeout=4).stdout.strip()
+    except Exception as exc:
+        return False, f"切换拥塞控制失败：{exc}"
+    return True, f"BBR 已关闭，当前拥塞控制：{cur or 'cubic'}（已恢复 cubic）"
+
+
 def sign_session(username: str, secret: str) -> str:
     exp = int(time.time()) + SESSION_TTL
     msg = f"{username}|{exp}"
@@ -1551,7 +1750,44 @@ def build_sub_content(fmt: str) -> tuple[str, str, bytes]:
 # ==================== 流量统计（F5，clash_api）====================
 _TRAFFIC_LOCK = threading.Lock()
 _TRAFFIC_STATE = {"ts": None, "up": 0, "down": 0, "total_up": 0, "total_down": 0,
-                  "by_inbound": {}, "conn": {}, "core_total_up": 0, "core_total_down": 0}
+                  "by_inbound": {}, "conn": {}, "core_total_up": 0, "core_total_down": 0,
+                  "day_up": 0, "day_down": 0, "month_up": 0, "month_down": 0,
+                  "day": "", "month": "", "_loaded": False}
+_TRAFFIC_FILE = PANEL_DIR / "traffic.json"
+
+
+def _traffic_load():
+    """从磁盘恢复今日/当月/累计流量（T20261129-033 P0：面板重启不丢失；跨天/跨月时对应桶归零）。"""
+    st = _TRAFFIC_STATE
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    month = time.strftime("%Y-%m", time.localtime())
+    try:
+        doc = json.loads(_TRAFFIC_FILE.read_text(encoding="utf-8"))
+        st["total_up"] = int(doc.get("total_up", 0) or 0)
+        st["total_down"] = int(doc.get("total_down", 0) or 0)
+        st["day_up"] = int(doc.get("day_up", 0) or 0) if doc.get("date") == today else 0
+        st["day_down"] = int(doc.get("day_down", 0) or 0) if doc.get("date") == today else 0
+        st["month_up"] = int(doc.get("month_up", 0) or 0) if doc.get("month") == month else 0
+        st["month_down"] = int(doc.get("month_down", 0) or 0) if doc.get("month") == month else 0
+    except Exception:
+        pass
+    st["day"] = today
+    st["month"] = month
+
+
+def _traffic_save():
+    """把今日/当月/累计流量写盘（小文件，每 5 秒一次，可忽略）。"""
+    try:
+        st = _TRAFFIC_STATE
+        _TRAFFIC_FILE.write_text(json.dumps({
+            "date": st.get("day", ""), "month": st.get("month", ""),
+            "day_up": st["day_up"], "day_down": st["day_down"],
+            "month_up": st["month_up"], "month_down": st["month_down"],
+            "total_up": st["total_up"], "total_down": st["total_down"],
+        }, ensure_ascii=False), encoding="utf-8")
+        os.chmod(_TRAFFIC_FILE, 0o600)
+    except Exception:
+        pass
 
 
 def _clash_api_secret() -> str:
@@ -1593,10 +1829,30 @@ def traffic_snapshot() -> dict:
     now = time.time()
     with _TRAFFIC_LOCK:
         st = _TRAFFIC_STATE
+        if not st.get("_loaded"):
+            _traffic_load()
+            st["_loaded"] = True
+        # 今日/当月归零（T20261129-033）：跨天清当日桶，跨月清当月桶
+        today = time.strftime("%Y-%m-%d", time.localtime(now))
+        month = time.strftime("%Y-%m", time.localtime(now))
+        if st.get("day") != today:
+            st["day"] = today
+            st["day_up"] = 0
+            st["day_down"] = 0
+        if st.get("month") != month:
+            st["month"] = month
+            st["month_up"] = 0
+            st["month_down"] = 0
         if st["ts"] is not None:
             dt = max(0.0, now - st["ts"])
-            st["total_up"] += int(st["up"] * dt)
-            st["total_down"] += int(st["down"] * dt)
+            du = int(st["up"] * dt)
+            dd = int(st["down"] * dt)
+            st["total_up"] += du
+            st["total_down"] += dd
+            st["day_up"] += du
+            st["day_down"] += dd
+            st["month_up"] += du
+            st["month_down"] += dd
         st["ts"] = now
         st["up"] = up
         st["down"] = down
@@ -1619,9 +1875,12 @@ def traffic_snapshot() -> dict:
                     e["down"] += dd
             seen[cid] = (cu, cd)
         st["conn"] = seen
+        _traffic_save()
         return {"ok": True, "available": True, "up": up, "down": down,
                 "connections": len(conns),
                 "total_up": st["total_up"], "total_down": st["total_down"],
+                "day_up": st["day_up"], "day_down": st["day_down"],
+                "month_up": st["month_up"], "month_down": st["month_down"],
                 "core_total_up": st["core_total_up"], "core_total_down": st["core_total_down"],
                 "by_inbound": {k: dict(v) for k, v in st["by_inbound"].items()}}
 
@@ -2398,6 +2657,19 @@ def collect_dashboard() -> dict:
 
     _mode = get_panel_mode()
     _sub_tok = get_or_create_sub_token()
+    _sub_urls = sub_urls(_sub_tok)
+    # P0 二维码（T20261129-033）：订阅二维码直接随 dashboard 下发，前端免单独请求。
+    # 生产环境曾出现 /api/sub/qr 单独拉取失败导致三个码全挂；现算好 SVG 一并下发，
+    # 前端优先用下发的 SVG，/api/sub/qr 仍保留作兜底。公网 IP 拿不到时不预生成，
+    # 前端按实际访问域名现拉（与展示的链接保持一致）。
+    _sub_qr = {}
+    if pub_ip and pub_ip != "YOUR_SERVER_IP":
+        _origin = f"{'https' if _mode['use_https'] else 'http'}://{pub_ip}:{_mode['port']}"
+        for _k, _rel in _sub_urls.items():
+            try:
+                _sub_qr[_k] = qr_svg(_origin + _rel)
+            except Exception:
+                pass
     _relays = _load_relays()
     return {
         "status": {
@@ -2413,7 +2685,7 @@ def collect_dashboard() -> dict:
         "cert": inspect_cert_info(),
         "inbounds": inbounds,
         # F1：订阅链接（登录后可见，相对路径；前端按公网 IP + 面板端口拼绝对地址）
-        "subscription": {"urls": sub_urls(_sub_tok), "token_prefix": _sub_tok[:8]},
+        "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr},
         # F6：中继列表（凭据不下发给前端）
         "relays": [{k: v for k, v in rel.items() if k != "credential"}
                    for tag, rel in sorted(_relays.items())],
@@ -2616,6 +2888,20 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 .hidden{display:none!important;}
 #loginBox{max-width:390px;margin:95px auto;}
 .toast{position:fixed;right:20px;bottom:20px;background:#0284c7;color:#fff;padding:11px 16px;border-radius:8px;font-size:13px;z-index:99;max-width:430px;box-shadow:0 8px 24px rgba(0,0,0,.4);}
+/* 多级菜单（T20261129-033 P1）：左侧导航 + 内容区，8 个一级页面 */
+.layout{display:flex;gap:16px;align-items:flex-start;}
+.side{position:sticky;top:20px;flex:0 0 188px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;}
+.side-title{font-size:15px;font-weight:700;padding:6px 10px 10px;color:var(--pri);border-bottom:1px solid var(--border);margin-bottom:6px;}
+.nav{display:block;width:100%;text-align:left;background:transparent;color:var(--text);padding:10px 12px;border-radius:8px;font-size:14px;}
+.nav:hover{background:#1e293b;opacity:1;}
+.nav.active{background:var(--pri);color:#0b1120;}
+.nav-sep{height:1px;background:var(--border);margin:6px 4px;}
+.content{flex:1;min-width:0;}
+.page{width:100%;}
+.subtabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
+.subtab{background:#1e293b;color:var(--text);padding:8px 16px;}
+.subtab.active{background:var(--pri);color:#0b1120;}
+@media (max-width:820px){.layout{flex-direction:column;}.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;}.side-title{width:100%;}.nav{width:auto;flex:1 1 auto;text-align:center;}}
 </style>
 </head>
 <body>
@@ -2631,6 +2917,22 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 </div>
 
 <div id="mainBox" class="wrap hidden">
+<div class="layout">
+  <nav class="side" id="sideMenu">
+    <div class="side-title">lgw-box 面板</div>
+    <button class="nav active" data-page="dashboard">仪表盘</button>
+    <button class="nav" data-page="nodes">节点管理</button>
+    <button class="nav" data-page="users">用户管理</button>
+    <button class="nav" data-page="sub">订阅管理</button>
+    <button class="nav" data-page="cert">证书</button>
+    <button class="nav" data-page="relay">中继</button>
+    <button class="nav" data-page="traffic">流量统计</button>
+    <button class="nav" data-page="settings">系统设置</button>
+    <div class="nav-sep"></div>
+    <button class="nav" data-act="logout">退出登录</button>
+  </nav>
+  <div class="content">
+  <div class="page" id="page-dashboard">
   <div class="card">
     <div class="flex">
       <div>
@@ -2653,12 +2955,23 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
     </div>
     <div id="ipWarn" class="hidden" style="margin-top:12px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;">公网 IP 获取失败，导出链接里还是 YOUR_SERVER_IP，导入后需手动改主机名；请检查 VPS 出网/DNS 后刷新页面。</div>
   </div>
-
+  <div class="card">
+    <strong style="font-size:15px;">快捷入口</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">左侧菜单进入各功能页；常用操作：</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="b-pri" data-act="goto-page" data-page="nodes" data-sub="nodes-add">新增节点</button>
+      <button class="b-pri" data-act="goto-page" data-page="sub">查看订阅地址 / 二维码</button>
+      <button class="b-pri" data-act="goto-page" data-page="traffic">查看流量</button>
+      <button class="b-sec" data-act="goto-page" data-page="settings">系统设置</button>
+    </div>
+  </div>
+  </div>
+  <div class="page hidden" id="page-traffic">
   <div class="card">
     <div class="flex">
       <div>
         <strong style="font-size:15px;">流量监控（实时速率 · 连接数 · 累计）</strong>
-        <div style="font-size:12px;color:var(--sub);margin-top:3px;">累计流量为本次面板启动后累计，面板重启清零；速率每 5 秒刷新一次</div>
+        <div style="font-size:12px;color:var(--sub);margin-top:3px;">今日/当月/总计为面板累计（持久保存，重启不丢失）；速率每 5 秒刷新一次</div>
       </div>
       <div style="font-size:12px;color:var(--sub);" id="trafficNote">clash_api 未连接</div>
     </div>
@@ -2666,11 +2979,19 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div class="stat"><div class="k">实时上行</div><div class="v" id="tUp">-</div></div>
       <div class="stat"><div class="k">实时下行</div><div class="v" id="tDown">-</div></div>
       <div class="stat"><div class="k">当前连接数</div><div class="v" id="tConn">-</div></div>
-      <div class="stat"><div class="k">本次累计（上行 / 下行）</div><div class="v" id="tTotal">-</div></div>
+      <div class="stat"><div class="k">今日流量（上行 / 下行）</div><div class="v" id="tDay">-</div></div>
+      <div class="stat"><div class="k">当月流量（上行 / 下行）</div><div class="v" id="tMonth">-</div></div>
+      <div class="stat"><div class="k">总计（上行 / 下行）</div><div class="v" id="tTotal">-</div></div>
     </div>
     <div id="tByInbound" style="margin-top:10px;font-size:13px;color:var(--sub);"></div>
   </div>
-
+  </div>
+  <div class="page hidden" id="page-nodes">
+  <div class="subtabs">
+    <button class="subtab active" data-sub="nodes-list">节点列表</button>
+    <button class="subtab" data-sub="nodes-add">新增节点</button>
+  </div>
+  <div id="sub-nodes-add" class="hidden">
   <div class="card">
     <details id="guideDetails" open>
       <summary>新手必读部署指南：协议推荐原因 & 到底要不要绑域名？（附一键建节点）</summary>
@@ -2712,7 +3033,28 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       </div>
     </details>
   </div>
+  </div>
+  <div id="sub-nodes-list">
+  <div id="editBox" class="card hidden">
+    <div class="flex">
+      <strong style="font-size:15px;" id="editTitle">编辑节点</strong>
+      <button class="b-sec" data-act="close-edit">取消</button>
+    </div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">只改提交的字段；改 Reality 的 SNI 只改 server_name 与握手目标，不动私钥；改端口会检查冲突与系统进程占用</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input id="ePort" placeholder="端口（留空不改）" style="width:130px;">
+      <input id="eSni" placeholder="SNI（留空不改）" style="width:220px;">
+      <input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;">
+      <input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;">
+      <input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;">
+      <button class="b-pri" data-act="submit-edit">保存修改</button>
+    </div>
+  </div>
 
+  <div id="ibList"></div>
+  </div>
+  </div>
+  <div class="page hidden" id="page-cert">
   <div class="card">
     <details>
       <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 零停机切换浏览器绿锁）</summary>
@@ -2756,7 +3098,8 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       </div>
     </details>
   </div>
-
+  </div>
+  <div class="page hidden" id="page-users">
   <div class="card">
     <div class="flex">
       <div>
@@ -2772,18 +3115,20 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       </div>
     </div>
   </div>
-
+  </div>
+  <div class="page hidden" id="page-sub">
   <div class="card">
     <div class="flex">
       <div>
-        <strong style="font-size:15px;">订阅分发（扫码或链接导入，手机直接用）</strong>
+        <strong style="font-size:15px;">订阅地址（三种格式，扫码或链接导入，手机直接用）</strong>
         <div style="font-size:12px;color:var(--sub);margin-top:3px;">链接含订阅 token，等同于节点密码，请勿公开转发；泄露时点“重置 token”让旧链接立即失效</div>
       </div>
       <button class="b-sec" data-act="rotate-sub">重置订阅 token</button>
     </div>
     <div id="subList" style="margin-top:12px;"></div>
   </div>
-
+  </div>
+  <div class="page hidden" id="page-relay">
   <div class="card">
     <details open>
       <summary>中继 / 链式代理（国内入口机 → 落地机，单跳）</summary>
@@ -2808,24 +3153,60 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div id="relayList" style="margin-top:12px;"></div>
     </details>
   </div>
-
-  <div id="editBox" class="card hidden">
-    <div class="flex">
-      <strong style="font-size:15px;" id="editTitle">编辑节点</strong>
-      <button class="b-sec" data-act="close-edit">取消</button>
-    </div>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">只改提交的字段；改 Reality 的 SNI 只改 server_name 与握手目标，不动私钥；改端口会检查冲突与系统进程占用</div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <input id="ePort" placeholder="端口（留空不改）" style="width:130px;">
-      <input id="eSni" placeholder="SNI（留空不改）" style="width:220px;">
-      <input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;">
-      <input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;">
-      <input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;">
-      <button class="b-pri" data-act="submit-edit">保存修改</button>
+  </div>
+  <div class="page hidden" id="page-settings">
+  <div class="subtabs">
+    <button class="subtab active" data-sub="settings-panel">面板设置</button>
+    <button class="subtab" data-sub="settings-account">账号安全</button>
+  </div>
+  <div id="sub-settings-panel">
+  <div class="card">
+    <strong style="font-size:15px;">面板端口</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <input id="setPortIn" placeholder="新端口，如 2012" style="width:160px;">
+      <button class="b-pri" data-act="set-port">保存并重启面板</button>
     </div>
   </div>
-
-  <div id="ibList"></div>
+  <div class="card">
+    <strong style="font-size:15px;">BBR 拥塞控制开关</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前拥塞控制：<code id="setBbrCur">-</code>；开启 = 应用 BBR + 32MB 缓冲调优（与 lgw 菜单同款）；关闭 = 删配置并切回 cubic。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="b-pri" data-act="set-bbr" data-enabled="true">开启 BBR</button>
+      <button class="b-sec" data-act="set-bbr" data-enabled="false">关闭 BBR（切回 cubic）</button>
+    </div>
+  </div>
+  <div class="card">
+    <strong style="font-size:15px;">面板访问模式（HTTP / HTTPS）</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前模式：<code id="setModeCur">-</code>；HTTP 明文模式只监听 127.0.0.1（需 SSH 隧道），公网请用 HTTPS。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="b-sec" id="modeBtn2" data-act="toggle-mode">切换模式</button>
+    </div>
+  </div>
+  <div class="card">
+    <strong style="font-size:15px;">订阅 token 轮换</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前 token 前 8 位：<code id="setSubTok">-</code>；轮换后旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <button class="b-sec" data-act="rotate-sub">重置订阅 token</button>
+    </div>
+  </div>
+  </div>
+  <div id="sub-settings-account" class="hidden">
+  <div class="card">
+    <strong style="font-size:15px;">修改密码（用户名可一起改）</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前用户名：<code id="setUserCur">-</code>；改完立即生效，旧密码与旧会话立即失效，请用新密码重新登录。新密码至少 8 位，建议 12 位以上混合字符。</div>
+    <div style="display:flex;flex-direction:column;gap:8px;max-width:420px;">
+      <input id="pwOld" type="password" placeholder="旧密码" autocomplete="current-password">
+      <input id="pwNew" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password">
+      <input id="pwNew2" type="password" placeholder="再输一次新密码" autocomplete="new-password">
+      <input id="pwUser" placeholder="新用户名（可选，留空不改）" autocomplete="off">
+      <div><button class="b-pri" data-act="change-password">确认修改密码</button></div>
+    </div>
+  </div>
+  </div>
+  </div>
+  </div>
+</div>
 </div>
 <div id="toast" class="toast hidden"></div>
 
@@ -3075,6 +3456,8 @@ async function refreshTraffic(){
       document.getElementById('tUp').textContent='-';
       document.getElementById('tDown').textContent='-';
       document.getElementById('tConn').textContent='-';
+      document.getElementById('tDay').textContent='-';
+      document.getElementById('tMonth').textContent='-';
       document.getElementById('tTotal').textContent='-';
       document.getElementById('tByInbound').textContent='';
       return;
@@ -3083,6 +3466,8 @@ async function refreshTraffic(){
     document.getElementById('tUp').textContent=fmtRate(d.up);
     document.getElementById('tDown').textContent=fmtRate(d.down);
     document.getElementById('tConn').textContent=d.connections;
+    document.getElementById('tDay').textContent=fmtBytes(d.day_up)+' / '+fmtBytes(d.day_down);
+    document.getElementById('tMonth').textContent=fmtBytes(d.month_up)+' / '+fmtBytes(d.month_down);
     document.getElementById('tTotal').textContent=fmtBytes(d.total_up)+' / '+fmtBytes(d.total_down);
     const rows=Object.entries(d.by_inbound||{}).map(([k,v])=>esc(k)+'：上行 '+fmtBytes(v.up)+' / 下行 '+fmtBytes(v.down)).join('<br>');
     document.getElementById('tByInbound').innerHTML=rows?('按入站累计：<br>'+rows):'暂无分入站累计（有连接产生流量后显示）';
@@ -3107,16 +3492,20 @@ async function renderSub(d){
         <code style="flex:1;min-width:260px;">${esc(url)}</code>
         <button class="b-sec" data-act="copy-sub" data-url="${esc(url)}">复制链接</button>
       </div>
-      <div class="qrBox" data-url="${esc(url)}" style="margin-top:8px;background:#fff;padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;"><span style="color:#64748b;font-size:12px;">二维码加载中…</span></div>
+      <div class="qrBox" data-key="${df.key}" data-url="${esc(url)}" style="margin-top:8px;background:#fff;padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;"><span style="color:#64748b;font-size:12px;">二维码加载中…</span></div>
     </div>`;
   }).join('');
-  // 二维码：后端现算 SVG，不经过任何第三方服务
+  // 二维码：优先用 dashboard 下发的 SVG（免单独请求，生产环境曾因单独拉取失败全挂）；
+  // 下发的没有（公网 IP 拿不到时）再调 /api/sub/qr 兜底，失败显示真实原因
+  const preQr=d.subscription.qr||{};
   box.querySelectorAll('.qrBox').forEach(async el=>{
+    const pre=preQr[el.dataset.key];
+    if(pre){el.innerHTML=pre;const svg=el.querySelector('svg');if(svg){svg.setAttribute('width','152');svg.setAttribute('height','152');}return;}
     try{
       const r=await req('/api/sub/qr?data='+encodeURIComponent(el.dataset.url));
       if(r.ok&&r.svg){el.innerHTML=r.svg;el.querySelector('svg').setAttribute('width','152');el.querySelector('svg').setAttribute('height','152');}
-      else{el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码生成失败</span>';}
-    }catch(e){el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码加载失败</span>';}
+      else{el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码生成失败'+(r.error?'：'+esc(r.error):'')+'</span>';}
+    }catch(e){el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码加载失败：'+esc(e.message||'网络异常')+'</span>';}
   });
 }
 async function rotateSub(){
@@ -3164,6 +3553,7 @@ function openEdit(file,tag,type,port,sni,up,down){
   document.getElementById('ePwd').value='';
   document.getElementById('eDown').style.display=type==='hysteria2'?'':'none';
   document.getElementById('eUp').style.display=type==='hysteria2'?'':'none';
+  showPage('nodes');showSub('nodes-list');
   document.getElementById('editBox').classList.remove('hidden');
   document.getElementById('editBox').scrollIntoView({behavior:'smooth',block:'center'});
 }
@@ -3206,7 +3596,72 @@ async function togglePanelMode(){
     setTimeout(()=>{ location.href = scheme+'://'+location.hostname+':'+port+'/'; }, 2500);
   }
 }
+// 多级菜单（T20261129-033 P1）：左侧一级导航 + 页面内二级切换
+function showPage(page){
+  document.querySelectorAll('#sideMenu .nav[data-page]').forEach(b=>b.classList.toggle('active',b.dataset.page===page));
+  document.querySelectorAll('.page').forEach(p=>p.classList.toggle('hidden',p.id!=='page-'+page));
+  window._curPage=page;
+  if(page==='settings')loadSettings();
+  if(page==='traffic')refreshTraffic();
+}
+function showSub(sub){
+  const grp=sub.split('-')[0];
+  document.querySelectorAll('[data-sub]').forEach(b=>{
+    if(b.dataset.sub.split('-')[0]===grp)b.classList.toggle('active',b.dataset.sub===sub);
+  });
+  document.querySelectorAll('[id^="sub-"]').forEach(d=>{
+    if(d.id.slice(4).split('-')[0]===grp)d.classList.toggle('hidden',d.id!=='sub-'+sub);
+  });
+}
+async function loadSettings(){
+  try{
+    const d=await req('/api/settings/get',{method:'POST'});
+    if(!d.ok)return;
+    document.getElementById('setPortCur').textContent=d.port;
+    document.getElementById('setPortIn').placeholder='新端口，如 '+d.port;
+    document.getElementById('setBbrCur').textContent=(d.bbr_enabled?'BBR（已开启）':(d.bbr_current||'-')+'（未开启）');
+    document.getElementById('setModeCur').textContent=d.use_https?'HTTPS 加密':'HTTP 明文（仅本机）';
+    document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
+    document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
+    document.getElementById('setUserCur').textContent=d.username||'admin';
+  }catch(e){}
+}
+async function setPort(){
+  const v=document.getElementById('setPortIn').value.trim();
+  if(!v)return msg('请先填写新端口');
+  if(!confirm('确定把面板端口改为 '+v+' 吗？面板将重启，浏览器会自动跳到新端口。'))return;
+  const r=await req('/api/settings/port',{method:'POST',body:JSON.stringify({port:v})});
+  msg(r.message||r.error);
+  if(r.ok&&r.port){
+    const scheme=location.protocol==='https:'?'https':'http';
+    setTimeout(()=>{location.href=scheme+'://'+location.hostname+':'+r.port+'/';},2500);
+  }
+}
+async function setBbr(enabled){
+  const r=await req('/api/settings/bbr',{method:'POST',body:JSON.stringify({enabled:enabled})});
+  msg(r.message||r.error);
+  if(r.ok){loadSettings();refresh();}
+}
+async function changePassword(){
+  const oldPw=document.getElementById('pwOld').value;
+  const newPw=document.getElementById('pwNew').value;
+  const newPw2=document.getElementById('pwNew2').value;
+  const newUser=document.getElementById('pwUser').value.trim();
+  if(!oldPw||!newPw||!newPw2)return msg('请完整填写旧密码与两次新密码');
+  if(newPw!==newPw2)return msg('两次新密码不一致');
+  if(!confirm('确定修改密码吗？改完旧密码立即失效，需用新密码重新登录。'))return;
+  const r=await req('/api/password/change',{method:'POST',body:JSON.stringify({old_password:oldPw,new_password:newPw,new_username:newUser||undefined})});
+  msg(r.message||r.error);
+  if(r.ok){
+    document.getElementById('pwOld').value='';
+    document.getElementById('pwNew').value='';
+    document.getElementById('pwNew2').value='';
+    document.getElementById('pwUser').value='';
+    setTimeout(()=>location.reload(),1600);
+  }
+}
 function focusAddUser(){
+  showPage('users');
   const el=document.getElementById('gName');
   el.scrollIntoView({behavior:'smooth',block:'center'});
   el.focus();
@@ -3239,6 +3694,17 @@ document.addEventListener('click', async e=>{
   else if(act==='del-user')delUser(el.dataset.prefix,el.dataset.cred);
   else if(act==='del-node')delNode(el.dataset.file,el.dataset.tag);
   else if(act==='focus-add-user')focusAddUser();
+  else if(act==='goto-page'){showPage(el.dataset.page);if(el.dataset.sub)showSub(el.dataset.sub);}
+  else if(act==='change-password')changePassword();
+  else if(act==='set-port')setPort();
+  else if(act==='set-bbr')setBbr(el.dataset.enabled==='true');
+});
+// 左侧一级菜单 / 页面内二级切换（T20261129-033 P1；带 data-act 的快捷按钮走上方委托，不重复触发）
+document.addEventListener('click', e=>{
+  const nav=e.target.closest('[data-page]:not([data-act])');
+  if(nav){showPage(nav.dataset.page);return;}
+  const sub=e.target.closest('[data-sub]');
+  if(sub){showSub(sub.dataset.sub);return;}
 });
 document.addEventListener('change', e=>{
   const el=e.target.closest('input[type=file][data-target]');
@@ -3426,6 +3892,45 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/api/mode/get":
             return self.reply_json(200, {"ok": True, **get_panel_mode()})
+
+        if self.path == "/api/password/change":
+            b = self.body_json()
+            ok, msg = change_admin_password(b.get("old_password", ""), b.get("new_password", ""),
+                                            b.get("new_username"))
+            audit_log("password-change", f"改密码 ok={ok}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/settings/get":
+            bbr = get_bbr_status()
+            mode = get_panel_mode()
+            try:
+                _uname = load_auth().get("username", "admin")
+            except Exception:
+                _uname = "admin"
+            return self.reply_json(200, {"ok": True, "port": mode["port"], "use_https": mode["use_https"],
+                                         "bbr_enabled": bbr["enabled"], "bbr_current": bbr["current"],
+                                         "username": _uname,
+                                         "sub_token_prefix": get_or_create_sub_token()[:8]})
+
+        if self.path == "/api/settings/port":
+            b = self.body_json()
+            ok, msg = set_panel_port(b.get("port"))
+            audit_log("settings-port", f"改端口 ok={ok}: {msg[:80]}", ip)
+            _new_port = None
+            if ok:
+                try:
+                    _new_port = get_panel_mode()["port"]
+                except Exception:
+                    _new_port = None
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg, "port": _new_port})
+
+        if self.path == "/api/settings/bbr":
+            b = self.body_json()
+            if not isinstance(b.get("enabled"), bool):
+                return self.reply_json(400, {"ok": False, "error": "enabled 须为 true/false"})
+            ok, msg = set_bbr(b["enabled"])
+            audit_log("settings-bbr", f"BBR {'开' if b['enabled'] else '关'} ok={ok}: {msg[:80]}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
         if self.path == "/api/cert/update":
             b = self.body_json()
