@@ -3022,7 +3022,13 @@ async function refresh(){
         </table>`;
       box.appendChild(el);
     });
-  }catch(e){}
+  }catch(e){
+    // 兜底（T20261129-032 空白页）：dashboard 请求失败时也显示登录框，绝不能两个框都藏着。
+    // 401 时 req() 已显示过登录框，这里重复设置无害；网络故障/500/非 JSON 时靠这里兜底。
+    document.getElementById('mainBox').classList.add('hidden');
+    document.getElementById('loginBox').classList.remove('hidden');
+    msg('面板加载失败，请刷新重试（'+(e.message||'网络异常')+'）');
+  }
 }
 async function addGlobalUser(){
   const name=document.getElementById('gName').value.trim();
