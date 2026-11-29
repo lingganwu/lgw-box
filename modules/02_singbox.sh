@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # lgw-box Module 02: sing-box Core Lifecycle, Protocols, Users & Subscriptions
 
+# install.sh calls this with 'true' (force); other callers omit the arg
+# shellcheck disable=SC2120
 install_or_upgrade_singbox() {
     ensure_base_tools
     local force="${1:-false}"
@@ -204,7 +206,7 @@ check_port_fragment() {
 }
 
 # F11: 写同协议分片前确认——存在时打印现有端口与用户数，拒绝则取消（不删旧文件）
-# extra_note: 补充说明（如 Reality 密钥轮换提醒）；用户数不会被清空（部署会带入全部已有用户），故不写“清空用户”
+# extra_note: 补充说明（如 Reality 密钥轮换提醒）；用户数不会被清空（部署会带入全部已有用户），故不写「清空用户」
 confirm_overwrite() {
     local frag="$1" label="$2" extra_note="${3:-}"
     [[ -f "${frag}" ]] || return 0
@@ -1127,7 +1129,7 @@ PY
 manage_routing_security_cli() {
     ensure_sb_base_json
     msg_info "\n================ 出站分流、屏蔽规则与端口跳跃 ================"
-    msg_info "默认防护（始终开启，写在 00_base.json，不会被下面的“恢复默认”删掉）：25 端口出站拒绝、私有 IP 出站拒绝。"
+    msg_info "默认防护（始终开启，写在 00_base.json，不会被下面的「恢复默认」删掉）：25 端口出站拒绝、私有 IP 出站拒绝。"
     echo " 1) 开启屏蔽 BT 下载与大陆 IP 直连回流防护 (防版权投诉)"
     echo " 2) 配置 Socks5 落地机出站分流 (用于解锁 OpenAI / Netflix 等)"
     echo " 3) 恢复默认纯净直连路由规则"

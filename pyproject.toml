@@ -1,0 +1,11 @@
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint]
+# E = pycodestyle errors, F = pyflakes (real bugs: undefined names, unused
+# imports). E501 (line length) is ignored: the panel has long Chinese
+# comments and URLs by design. Style rules (BLE/UP/I/S) are intentionally
+# not enforced: broad `except Exception` is deliberate in a long-running
+# panel server, and import order is kept stable for readability.
+select = ["E", "F"]
+ignore = ["E501"]

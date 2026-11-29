@@ -3,6 +3,8 @@
 
 VA_DIR="/etc/lgw-box"
 SB_DIR="${VA_DIR}/sing-box"
+# SB_BIN/SB_ARCH are consumed by modules/02_singbox.sh (sourced together by install.sh)
+# shellcheck disable=SC2034
 SB_BIN="${SB_DIR}/sing-box"
 SB_CONF_DIR="${SB_DIR}/conf"
 SB_FRAG_DIR="${SB_CONF_DIR}/config"
@@ -187,6 +189,8 @@ check_root_and_os() {
         fi
     fi
 
+    # SB_ARCH is consumed by modules/02_singbox.sh
+    # shellcheck disable=SC2034
     case "$(uname -m)" in
         x86_64|amd64)   SB_ARCH="linux-amd64" ;;
         aarch64|arm64)  SB_ARCH="linux-arm64" ;;
@@ -307,7 +311,7 @@ net.ipv4.tcp_slow_start_after_idle = 0
 net.core.somaxconn = 8192
 EOF
     sysctl --system >/dev/null 2>&1 || sysctl -p "${conf}" >/dev/null 2>&1 || true
-    # #28: 查实际应用结果再报成功，不再无条件打印“调优已生效”
+    # #28: 查实际应用结果再报成功，不再无条件打印「调优已生效」
     local cur_cc cur_rmem
     cur_cc="$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || true)"
     cur_rmem="$(sysctl -n net.core.rmem_max 2>/dev/null || true)"

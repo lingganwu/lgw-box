@@ -26,7 +26,7 @@ deploy_web_panel() {
     fi
     chmod 755 "${PANEL_DIR}/server.py"
 
-    # #36: 初始化失败不再报“已启动”——查返回码、查 auth.json 是否生成
+    # #36: 初始化失败不再报「已启动」——查返回码、查 auth.json 是否生成
     if ! python3 "${PANEL_DIR}/server.py" --port "${port}" --init-only; then
         msg_err "面板初始化失败（python3 server.py --init-only 返回非 0），面板未启动。"
         msg_err "可能原因：Python 版本过低（需 3.9+，Ubuntu 20.04 默认 3.8 请升级，python3 --version 查看）、端口 ${port} 被占用、python3 未装好。"
@@ -234,7 +234,8 @@ update_lgw_box_suite() {
         msg_err "创建临时目录失败。"
         return 1
     fi
-    local bak_d="${VA_DIR}/.backup/$(date +%Y%m%d-%H%M%S)"
+    local bak_d
+    bak_d="${VA_DIR}/.backup/$(date +%Y%m%d-%H%M%S)"
     msg_info "\n---> 正在从 GitHub (${slug}@${branch}) 在线更新 lgw-box..."
     # #44: 更新前后对比 sha，相同提示已是最新
     local new_sha old_sha
