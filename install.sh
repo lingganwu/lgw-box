@@ -138,7 +138,9 @@ main_menu() {
         echo -e "\033[33m 9. [节点编辑]     修改已部署节点的端口 / SNI / 带宽（不断流）\033[0m"
         echo -e "\033[33m 0. 退出\033[0m"
         echo -e "\033[31m==============================================================\033[0m"
-        read -r -p "请选择 [0-9]: " opt
+        # B5（华为云部署实测 T20261129-031）：stdin 遇 EOF 时 read 返回非零，
+        # 不加判断会在 while true 里无限刷菜单；直接干净退出。
+        read -r -p "请选择 [0-9]: " opt || { echo; msg_info "输入已结束，退出。"; exit 0; }
         # 菜单动作加 || true：set -e 下某个动作失败只回菜单，不直接杀掉整个 CLI（#4）
         case "${opt}" in
             1) manage_panel_menu || true ;;
@@ -150,7 +152,8 @@ main_menu() {
             7) manage_routing_security_cli || true ;;
             8)
                 echo " 1) 新手选型与域名必读指南   2) 升级 sing-box 核心   3) 查看运行日志   4) 在线更新 lgw-box   5) 彻底卸载"
-                read -r -p "请选择 [1-5]: " m_sub
+                # B5 同上：子菜单 read 遇 EOF 也直接退出，不回主菜单再刷一次
+                read -r -p "请选择 [1-5]: " m_sub || { echo; msg_info "输入已结束，退出。"; exit 0; }
                 case "${m_sub}" in
                     1) show_novice_guide_cli || true ;;
                     2) install_or_upgrade_singbox true && rebuild_and_restart_singbox || true ;;
