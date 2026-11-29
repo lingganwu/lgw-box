@@ -1,0 +1,30 @@
+# Runtime secrets & local build files (NEVER COMMIT)
+auth.json
+cert_meta.json
+*.pem
+*.key
+*.crt
+panel/auth.json
+panel/cert_meta.json
+panel/*.pem
+panel/*.key
+panel/*.crt
+*.bak
+*.orig
+
+# Editor / OS
+.idea
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local dev
+.worktrees/
+GEMINI.md
+GEMINI.zh-CN.md
+AGENTS.md
+docs
+.sisyphus
+tests
+test

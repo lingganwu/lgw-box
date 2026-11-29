@@ -1,0 +1,37 @@
+name: CI Syntax & Smoke Check
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  syntax:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Bash syntax check (install.sh + modules)
+        run: |
+          bash -n install.sh
+          for f in modules/*.sh; do
+            echo "checking $f"
+            bash -n "$f"
+          done
+
+      - name: Python compile check (panel/server.py)
+        run: python3 -m py_compile panel/server.py
+
+      - name: Scan for hardcoded secrets
+        run: |
+          echo "Scanning for hardcoded passwords, tokens, private keys..."
+          ! grep -RInE "(password|passwd|token|secret|api[_-]?key)[[:space:]]*=[[:space:]]*['\"][^'\"]{8,}" --include="*.sh" --include="*.py" install.sh modules/ panel/ || (echo "Possible hardcoded secret found" && exit 1)
+          ! grep -RInE "BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY" --include="*.sh" --include="*.py" --include="*.md" . || (echo "Private key material found" && exit 1)
+          echo "Secret scan passed"
+
+      - name: Panel smoke test (--init-only)
+        run: |
+          python3 panel/server.py --init-only
+          echo "Panel --init-only smoke test passed"
