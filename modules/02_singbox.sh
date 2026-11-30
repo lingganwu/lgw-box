@@ -309,12 +309,18 @@ fragment_name_suffix() {
     tag="$(jq -r '.inbounds[0].tag // empty' "${frag}" 2>/dev/null)"
     case "${t}" in
         vless)
-            if [[ "${tag}" == *"TLS"* ]]; then echo "VLESS_TLS_Vision"; else echo "Reality_Vision"; fi ;;
+            if [[ "${tag}" == "VLESS-WS" ]]; then echo "VLESS_WS";
+            elif [[ "${tag}" == *"TLS"* ]]; then echo "VLESS_TLS_Vision"; else echo "Reality_Vision"; fi ;;
         hysteria2) echo "Hysteria2" ;;
         tuic) echo "TUIC_v5" ;;
         trojan) echo "Trojan_TLS" ;;
         anytls) echo "AnyTLS" ;;
-        shadowsocks) echo "Shadowsocks_2022" ;;
+        vmess) echo "VMess" ;;
+        naive) echo "Naive" ;;
+        shadowtls) echo "ShadowTLS" ;;
+        shadowsocks)
+            # 第三批：SS 经典分片回退后缀与 SS2022 不同，按文件名区分
+            if [[ "$(basename "${frag}")" == "15_shadowsocks_classic_inbounds.json" ]]; then echo "Shadowsocks_Classic"; else echo "Shadowsocks_2022"; fi ;;
         *) echo "User" ;;
     esac
 }
@@ -420,8 +426,8 @@ collect_all_users() {
     # 同规则），再按基名去重；无已知后缀时保留全名，绝不首段截取。
     jq -s -c '
       def strip_suffix:
-        (.name // "default") as $n
-        | (["VLESS_TLS_Vision","Reality_Vision","Hysteria2","TUIC_v5","Trojan_TLS","AnyTLS","Shadowsocks_2022","Shadowsocks2022","User"]
+        (.name // .username // "default") as $n
+        | (["VLESS_TLS_Vision","Reality_Vision","Hysteria2","TUIC_v5","Trojan_TLS","AnyTLS","Shadowsocks_2022","Shadowsocks2022","VMess","Shadowsocks_Classic","VLESS_WS","Naive","ShadowTLS","User"]
            | map(. as $suf | select($n | endswith("-" + $suf)) | $suf) | first) as $s
         | if $s and (($n | length) - ($s | length) - 1) > 0
           then $n[0:(($n | length) - ($s | length) - 1)] else $n end;
@@ -625,9 +631,84 @@ _write_ss2022_fragment() {
     return 0
 }
 
-# 非交互核心：写 TUIC / Trojan / AnyTLS / VLESS-TLS 分片（协议与端口由调用方传入，已校验）。
+# 第三批：写 VMess 分片（端口由调用方传入，已校验）。
+# 供 deploy_extra_protocols_cli（交互）与 deploy_all_protocols_cli（一键全装）共用。
+_write_vmess_fragment() {
+    local port="$1"
+    local users_json frag_json
+    users_json="$(ensure_users_json)" || return 1
+    if ! frag_json="$(jq -n --argjson port "${port}" --argjson users "${users_json}" '
+    {"inbounds": [{"type": "vmess", "tag": "VMess", "listen": "::", "listen_port": $port,
+      "users": [$users[] | {name: (.prefix + "-VMess"), uuid: (if .uuid != "" then .uuid else .password end), alterId: 0}]}]}')"; then
+        msg_err "生成 VMess 配置失败。"
+        return 1
+    fi
+    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/14_vmess_inbounds.json"
+    chmod 600 "${SB_FRAG_DIR}/14_vmess_inbounds.json"
+    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 第三批：写 Shadowsocks 经典分片（aes-128-gcm，普通密码；与 SS2022 分开的独立节点）。
+# 供 deploy_extra_protocols_cli（交互）与 deploy_all_protocols_cli（一键全装）共用。
+_write_ssclassic_fragment() {
+    local port="$1"
+    local users_json frag_json
+    users_json="$(ensure_users_json)" || return 1
+    if ! frag_json="$(jq -n --argjson port "${port}" --argjson users "${users_json}" '
+    {"inbounds": [{"type": "shadowsocks", "tag": "Shadowsocks-Classic", "listen": "::", "listen_port": $port,
+      "method": "aes-128-gcm",
+      "password": $users[0].password,
+      "users": [$users[] | {name: (.prefix + "-Shadowsocks_Classic"), password: (if .password != "" then .password else .uuid end)}]}]}')"; then
+        msg_err "生成 Shadowsocks 经典配置失败。"
+        return 1
+    fi
+    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/15_shadowsocks_classic_inbounds.json"
+    chmod 600 "${SB_FRAG_DIR}/15_shadowsocks_classic_inbounds.json"
+    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
+    allow_port "${port}" udp || msg_warn "防火墙放行 UDP ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 第三批：写 ShadowTLS v3 分片（端口与握手域名由调用方传入，已校验）。
+# 双层结构：外层 shadowtls（detour 到内层）+ 仅监听 127.0.0.1 的内层 SS；
+# 内外两层用同一用户凭据（ensure_users_json 的 password/uuid），内层端口随机、不与任何
+# 已有分片端口冲突。供 deploy_extra_protocols_cli（交互）与 deploy_all_protocols_cli 共用。
+_write_shadowtls_fragment() {
+    local port="$1" hs="${2:-www.bing.com}"
+    local users_json frag_json inner_port
+    users_json="$(ensure_users_json)" || return 1
+    inner_port=""
+    local i cand
+    for ((i=0; i<10; i++)); do
+        cand="$(_pick_free_port 40000 49999 tcp "${SB_FRAG_DIR}/18_shadowtls_inbounds.json" 2>/dev/null || true)"
+        [[ -n "${cand}" && "${cand}" != "${port}" ]] && { inner_port="${cand}"; break; }
+    done
+    [[ -n "${inner_port}" ]] || { msg_err "内层端口随机分配失败（40000-49999 均被占用）。"; return 1; }
+    if ! frag_json="$(jq -n --argjson port "${port}" --argjson iport "${inner_port}" --arg hs "${hs}" \
+        --argjson users "${users_json}" '
+    {"inbounds": [
+      {"type": "shadowtls", "tag": "ShadowTLS", "listen": "::", "listen_port": $port, "version": 3,
+       "users": [$users[] | {name: (.prefix + "-ShadowTLS"), password: (if .password != "" then .password else .uuid end)}],
+       "handshake": {"server": $hs, "server_port": 443}, "detour": "ShadowTLS-SS"},
+      {"type": "shadowsocks", "tag": "ShadowTLS-SS", "listen": "127.0.0.1", "listen_port": $iport,
+       "method": "aes-128-gcm", "password": $users[0].password,
+       "users": [$users[] | {name: (.prefix + "-ShadowTLS"), password: (if .password != "" then .password else .uuid end)}]}
+    ]}')"; then
+        msg_err "生成 ShadowTLS 配置失败。"
+        return 1
+    fi
+    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/18_shadowtls_inbounds.json"
+    chmod 600 "${SB_FRAG_DIR}/18_shadowtls_inbounds.json"
+    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 非交互核心：写 TUIC / Trojan / AnyTLS / VLESS-TLS / VLESS-WS / Naive 分片
+# （协议与端口由调用方传入，已校验）。
 # 供 deploy_extra_protocols_cli（交互）与 deploy_all_protocols_cli（一键全装）共用，jq 模板只此一处。
-# proto 取值：tuic / trojan / anytls / vless-tls。
+# proto 取值：tuic / trojan / anytls / vless-tls / vless-ws / naive。
+# vless-ws 的 WS 路径由第 3 参数传入（空则随机）；naive 不需要额外参数。
 _write_tls_proto_fragment() {
     local proto="$1" port="$2"
     local target_frag target_proto
@@ -636,6 +717,8 @@ _write_tls_proto_fragment() {
         trojan) target_frag="04_trojan_TCP_inbounds.json"; target_proto="tcp" ;;
         anytls) target_frag="13_anytls_inbounds.json"; target_proto="tcp" ;;
         vless-tls) target_frag="02_VLESS_TCP_inbounds.json"; target_proto="tcp" ;;
+        vless-ws) target_frag="16_vless_ws_inbounds.json"; target_proto="tcp" ;;
+        naive) target_frag="17_naive_inbounds.json"; target_proto="tcp" ;;
         *) msg_err "未知协议：${proto}"; return 1 ;;
     esac
     local c_path k_path sni users_json frag_json
@@ -682,6 +765,36 @@ _write_tls_proto_fragment() {
                 msg_err "生成 VLESS-TLS 配置失败。"; return 1
             fi
             ;;
+        vless-ws)
+            # 第三批：VLESS + WebSocket + TLS。WS 用户无 flow（vision 只用于 TCP 直连）；
+            # 路径由第 3 参数传入，空则随机生成 8 位 hex。
+            local ws_path="${3:-}"
+            if [[ -z "${ws_path}" ]]; then
+                ws_path="/$(openssl rand -hex 4 2>/dev/null || head -c 4 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+            fi
+            [[ "${ws_path}" != /* ]] && ws_path="/${ws_path}"
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --arg wpath "${ws_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "vless", "tag": "VLESS-WS", "listen": "::", "listen_port": $port,
+              "users": [$users[] | {name: (.prefix + "-VLESS_WS"), uuid: (if .uuid != "" then .uuid else .password end)}],
+              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath},
+              "transport": {"type": "ws", "path": $wpath}}]}')"; then
+                msg_err "生成 VLESS-WS 配置失败。"; return 1
+            fi
+            ;;
+        naive)
+            # 第三批：NaiveProxy（username + password，走 TLS；network tcp）。
+            # 注意：sing-box 1.14.6 的 naive 用户结构没有 name 字段，多写会导致
+            # sing-box check 报 unknown field "name"；身份识别用 username。
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "naive", "tag": "Naive", "listen": "::", "listen_port": $port,
+              "users": [$users[] | {username: .prefix, password: (if .password != "" then .password else .uuid end)}],
+              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath},
+              "network": "tcp"}]}')"; then
+                msg_err "生成 Naive 配置失败。"; return 1
+            fi
+            ;;
     esac
     printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
     chmod 600 "${SB_FRAG_DIR}/${target_frag}"
@@ -690,7 +803,7 @@ _write_tls_proto_fragment() {
 }
 
 # 一键部署全部协议（子菜单 1）：VLESS Reality、Hysteria2、Shadowsocks 2022、
-# TUIC v5、Trojan、AnyTLS，六协议一次装完。
+# TUIC v5、Trojan、AnyTLS、VMess、Shadowsocks 经典、VLESS-WS、Naive、ShadowTLS，十一协议一次装完。
 # 交互：每项都提示用户填（端口/SNI/带宽），每个提示都带默认值，回车即默认；
 # 已部署的协议先问是否覆盖（confirm_overwrite），拒绝则跳过并注明。
 # 只做一次合并 + 一次重启；某协议失败只报出来并继续其余，最后汇总成功/失败；
@@ -698,7 +811,7 @@ _write_tls_proto_fragment() {
 deploy_all_protocols_cli() {
     install_or_upgrade_singbox
     apply_bbr_and_buffers || true
-    msg_info "\n================ 一键部署全部协议（6 协议一次装完） ================"
+    msg_info "\n================ 一键部署全部协议（11 协议一次装完） ================"
     msg_info "每项都会提示，默认值已填好，直接回车即用默认；想改再敲值。"
     local -a _names=() _ports=() _stats=()
     local _ok=0 _fail=0 _skip=0
@@ -788,6 +901,89 @@ deploy_all_protocols_cli() {
         if _write_tls_proto_fragment "${_proto}" "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
     done
 
+    # ---- 7) VMess（TCP 40000-49999）----
+    _label="VMess"; _frag="${SB_FRAG_DIR}/14_vmess_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "VMess"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "VMess TCP" 40000 49999 tcp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            if _write_vmess_fragment "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
+    # ---- 8) Shadowsocks 经典（TCP+UDP 40000-49999，aes-128-gcm）----
+    _label="Shadowsocks-经典"; _frag="${SB_FRAG_DIR}/15_shadowsocks_classic_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "Shadowsocks 经典"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "Shadowsocks 经典" 40000 49999 both "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            if _write_ssclassic_fragment "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
+    # ---- 9) VLESS + WebSocket + TLS（TCP 40000-49999，WS 路径默认随机）----
+    _label="VLESS-WS"; _frag="${SB_FRAG_DIR}/16_vless_ws_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "VLESS-WS"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "VLESS-WS TCP" 40000 49999 tcp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            read -r -p "请输入 WebSocket 路径 [回车随机，如 /a1b2c3d4]: " _ws_path
+            _ws_path="${_ws_path:-}"
+            if _write_tls_proto_fragment "vless-ws" "${_port}" "${_ws_path}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
+    # ---- 10) NaiveProxy（TCP 40000-49999）----
+    _label="Naive"; _frag="${SB_FRAG_DIR}/17_naive_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "Naive"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "Naive TCP" 40000 49999 tcp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            if _write_tls_proto_fragment "naive" "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
+    # ---- 11) ShadowTLS v3（TCP 40000-49999，握手域名默认 www.bing.com）----
+    _label="ShadowTLS"; _frag="${SB_FRAG_DIR}/18_shadowtls_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "ShadowTLS"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "ShadowTLS TCP" 40000 49999 tcp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            read -r -p "请输入 ShadowTLS 握手域名 [回车默认 www.bing.com]: " _hs
+            _hs="${_hs:-www.bing.com}"
+            if ! validate_sni "${_hs}"; then
+                msg_warn "握手域名格式不正确：${_hs}，改用默认 www.bing.com。"
+                _hs="www.bing.com"
+            fi
+            if _write_shadowtls_fragment "${_port}" "${_hs}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
     # ---- 汇总 + 一次合并重启 ----
     msg_info "\n================ 部署汇总 ================"
     local i
@@ -808,7 +1004,7 @@ deploy_all_protocols_cli() {
     # 健康检查（失败只警告，不改已部署状态）
     for ((i=0; i<${#_names[@]}; i++)); do
         [[ "${_stats[$i]}" == "已部署" ]] || continue
-        local _hp="tcp"; [[ "${_names[$i]}" == "Hysteria2" || "${_names[$i]}" == "TUIC-v5" ]] && _hp="udp"; [[ "${_names[$i]}" == "Shadowsocks-2022" ]] && _hp="both"
+        local _hp="tcp"; [[ "${_names[$i]}" == "Hysteria2" || "${_names[$i]}" == "TUIC-v5" ]] && _hp="udp"; [[ "${_names[$i]}" == "Shadowsocks-2022" || "${_names[$i]}" == "Shadowsocks-经典" ]] && _hp="both"
         check_node_health "${_ports[$i]}" "${_hp}" || msg_warn "${_names[$i]}（端口 ${_ports[$i]}）健康检查未通过，请按上面提示排查后再使用。"
     done
     msg_warn "重要提醒：请确认云服务商后台防火墙/安全组已放行上述端口！"
@@ -934,8 +1130,13 @@ deploy_extra_protocols_cli() {
     echo " 4) 部署 VLESS + TLS + Vision 节点 (建议先签发域名证书)"
     echo " 5) 部署 Shadowsocks 2022 节点 (2022-blake3-aes-128-gcm)"
     echo " 6) 删除已安装的单个协议节点"
+    echo " 7) 部署 VMess 节点 (UUID 体系，老客户端兼容)"
+    echo " 8) 部署 Shadowsocks 经典节点 (aes-128-gcm，通用 SS 客户端)"
+    echo " 9) 部署 VLESS + WebSocket + TLS 节点 (可走 CDN、标准 443)"
+    echo "10) 部署 NaiveProxy 节点 (HTTP/2 代理，抗主动探测)"
+    echo "11) 部署 ShadowTLS v3 节点 (伪装正常 TLS 握手)"
     echo " 0) 返回主菜单"
-    read -r -p "请选择 [0-6]: " ex_opt
+    read -r -p "请选择 [0-11]: " ex_opt
     [[ "${ex_opt}" == "0" || -z "${ex_opt}" ]] && return 0
 
     # F2: SS2022 走独立部署函数
@@ -979,21 +1180,47 @@ deploy_extra_protocols_cli() {
         2) target_frag="04_trojan_TCP_inbounds.json"; target_proto="tcp"; target_label="Trojan" ;;
         3) target_frag="13_anytls_inbounds.json"; target_proto="tcp"; target_label="AnyTLS" ;;
         4) target_frag="02_VLESS_TCP_inbounds.json"; target_proto="tcp"; target_label="VLESS-TLS" ;;
+        7) target_frag="14_vmess_inbounds.json"; target_proto="tcp"; target_label="VMess" ;;
+        8) target_frag="15_shadowsocks_classic_inbounds.json"; target_proto="both"; target_label="Shadowsocks 经典" ;;
+        9) target_frag="16_vless_ws_inbounds.json"; target_proto="tcp"; target_label="VLESS-WS" ;;
+        10) target_frag="17_naive_inbounds.json"; target_proto="tcp"; target_label="Naive" ;;
+        11) target_frag="18_shadowtls_inbounds.json"; target_proto="tcp"; target_label="ShadowTLS" ;;
         *) return 0 ;;
     esac
     check_port_fragment "${port}" "${SB_FRAG_DIR}/${target_frag}" || return 1
     check_port_system "${port}" "${target_proto}" || return 1
     # F11: 覆盖前确认
     confirm_overwrite "${SB_FRAG_DIR}/${target_frag}" "${target_label}" || return 0
-    local _proto
-    case "${ex_opt}" in
-        1) _proto="tuic" ;;
-        2) _proto="trojan" ;;
-        3) _proto="anytls" ;;
-        4) _proto="vless-tls" ;;
-        *) return 0 ;;
-    esac
-    _write_tls_proto_fragment "${_proto}" "${port}" || return 1
+    # 第三批：VMess / SS 经典 / ShadowTLS 走各自的 writer；VLESS-WS / Naive 走通用 TLS writer
+    if [[ "${ex_opt}" == "7" ]]; then
+        _write_vmess_fragment "${port}" || return 1
+    elif [[ "${ex_opt}" == "8" ]]; then
+        _write_ssclassic_fragment "${port}" || return 1
+    elif [[ "${ex_opt}" == "11" ]]; then
+        local _hs
+        read -r -p "请输入 ShadowTLS 握手域名 [回车默认 www.bing.com]: " _hs
+        _hs="${_hs:-www.bing.com}"
+        if ! validate_sni "${_hs}"; then msg_warn "握手域名格式不正确：${_hs}，改用默认 www.bing.com。"; _hs="www.bing.com"; fi
+        _write_shadowtls_fragment "${port}" "${_hs}" || return 1
+    else
+        local _proto _ws_path
+        case "${ex_opt}" in
+            1) _proto="tuic" ;;
+            2) _proto="trojan" ;;
+            3) _proto="anytls" ;;
+            4) _proto="vless-tls" ;;
+            9) _proto="vless-ws" ;;
+            10) _proto="naive" ;;
+            *) return 0 ;;
+        esac
+        if [[ "${_proto}" == "vless-ws" ]]; then
+            read -r -p "请输入 WebSocket 路径 [回车随机，如 /a1b2c3d4]: " _ws_path
+            _ws_path="${_ws_path:-}"
+            _write_tls_proto_fragment "${_proto}" "${port}" "${_ws_path}" || return 1
+        else
+            _write_tls_proto_fragment "${_proto}" "${port}" || return 1
+        fi
+    fi
     rebuild_and_restart_singbox || return 1
     # F7: 部署后健康检查（失败不回滚，但必须明说）
     check_node_health "${port}" "${target_proto}" || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
@@ -1067,7 +1294,7 @@ dash = srv.collect_dashboard()
 flt = sys.argv[1] if len(sys.argv) > 1 else ""
 for ib in dash["inbounds"]:
     for u in ib["users"]:
-        if flt and not u["name"].startswith(flt + "-"):
+        if flt and not (u["name"] == flt or u["name"].startswith(flt + "-")):
             continue
         if u["uri"]:
             print(f"{ib['type']}/{u['name']}\t{u['uri']}")
@@ -1117,7 +1344,7 @@ if not dash["inbounds"]:
 for ib in dash["inbounds"]:
     users = ib["users"]
     if flt:
-        users = [u for u in users if u["name"].startswith(flt + "-")]
+        users = [u for u in users if u["name"] == flt or u["name"].startswith(flt + "-")]
     if not users:
         continue
     print(f"\n  [{ib['type'].upper()}] {ib['tag']}  (端口: {ib['port']} | 安全: {ib['security']})")
@@ -1183,6 +1410,34 @@ edit_node_cli() {
             msg_ok "  SNI 已改为 ${new_sni}。"
         fi
     fi
+    # --- WS 路径（VLESS-WS）---
+    if [[ "${ftype}" == "vless" ]] && [[ "$(jq -r '.inbounds[0].transport.type // "tcp"' "${frag}")" == "ws" ]]; then
+        local cur_path new_path
+        cur_path="$(jq -r '.inbounds[0].transport.path // "/"' "${frag}")"
+        read -r -p "WS 路径 [当前 ${cur_path}]，回车保持，输入新值修改: " new_path
+        if [[ -n "${new_path}" && "${new_path}" != "${cur_path}" ]]; then
+            [[ "${new_path}" != /* ]] && new_path="/${new_path}"
+            if [[ "${new_path}" == *" "* || "${new_path}" == *"?"* || "${new_path}" == *"#"* ]]; then
+                msg_err "WS 路径格式不正确（以 / 开头，不含空格与 ?#）。"
+                return 1
+            fi
+            jq_update_inplace "${frag}" --arg p "${new_path}" '.inbounds[0].transport.path = $p' \
+                || { msg_err "修改 WS 路径失败。"; return 1; }
+            msg_ok "  WS 路径已改为 ${new_path}。"
+        fi
+    fi
+    # --- 握手域名（ShadowTLS：无 TLS 字段，改 handshake.server）---
+    if [[ "${ftype}" == "shadowtls" ]]; then
+        local cur_hs new_hs
+        cur_hs="$(jq -r '.inbounds[0].handshake.server // "www.bing.com"' "${frag}")"
+        read -r -p "握手域名 [当前 ${cur_hs}]，回车保持，输入新值修改: " new_hs
+        if [[ -n "${new_hs}" && "${new_hs}" != "${cur_hs}" ]]; then
+            validate_sni "${new_hs}" || { msg_err "握手域名格式不正确。"; return 1; }
+            jq_update_inplace "${frag}" --arg s "${new_hs}" '.inbounds[0].handshake.server = $s' \
+                || { msg_err "修改握手域名失败。"; return 1; }
+            msg_ok "  握手域名已改为 ${new_hs}。"
+        fi
+    fi
     # --- 带宽（HY2；存储字段是服务端视角，显示/输入用客户端视角，映射关系不变）---
     if [[ "${ftype}" == "hysteria2" ]]; then
         local cur_down cur_up new_down new_up
@@ -1239,35 +1494,41 @@ change_user_credential_cli() {
     fi
     local frag ftype new_cred
     for frag in "${targets[@]}"; do
-        if ! jq -e --arg p "${prefix}" '[.inbounds[]?.users[]? | select(.name | startswith($p + "-"))] | length > 0' "${frag}" >/dev/null 2>&1; then
+        if ! jq -e --arg p "${prefix}" '[.inbounds[]?.users[]? | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))] | length > 0' "${frag}" >/dev/null 2>&1; then
             msg_warn "节点 [$(basename "${frag}")] 里没有用户 ${prefix}，跳过。"
             continue
         fi
         ftype="$(jq -r '.inbounds[0].type' "${frag}")"
-        if [[ "${ftype}" == "vless" ]]; then
+        if [[ "${ftype}" == "vless" || "${ftype}" == "vmess" ]]; then
             new_cred="$("${SB_BIN}" generate uuid 2>/dev/null || true)"
             [[ -z "${new_cred}" ]] && { msg_err "生成 UUID 失败。"; return 1; }
             jq_update_inplace "${frag}" --arg p "${prefix}" --arg u "${new_cred}" \
-                '(.inbounds[].users[] | select(.name | startswith($p + "-"))).uuid = $u' \
+                '(.inbounds[].users[] | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))).uuid = $u' \
                 || { msg_err "修改凭据失败：$(basename "${frag}")"; return 1; }
         elif [[ "${ftype}" == "shadowsocks" ]]; then
-            new_cred="$(openssl rand -base64 16 2>/dev/null || head -c 16 /dev/urandom | base64 | tr -d '\n')"
+            # 第三批：SS 经典换普通密码（UUID 串），只有 SS2022 才换 16 字节密钥
+            if [[ "$(basename "${frag}")" == "15_shadowsocks_classic_inbounds.json" ]]; then
+                new_cred="$("${SB_BIN}" generate uuid 2>/dev/null || true)"
+                [[ -z "${new_cred}" ]] && { msg_err "生成 UUID 失败。"; return 1; }
+            else
+                new_cred="$(openssl rand -base64 16 2>/dev/null || head -c 16 /dev/urandom | base64 | tr -d '\n')"
+            fi
             jq_update_inplace "${frag}" --arg p "${prefix}" --arg pw "${new_cred}" \
-                '(.inbounds[].users[] | select(.name | startswith($p + "-"))).password = $pw' \
+                '(.inbounds[].users[] | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))).password = $pw' \
                 || { msg_err "修改凭据失败：$(basename "${frag}")"; return 1; }
         elif [[ "${ftype}" == "tuic" ]]; then
             # TUIC 用 uuid+password 双凭据：只换密码，uuid 不动
             new_cred="$(openssl rand -base64 16 2>/dev/null || true)"
             [[ -z "${new_cred}" ]] && new_cred="$("${SB_BIN}" generate uuid 2>/dev/null || true)"
             jq_update_inplace "${frag}" --arg p "${prefix}" --arg pw "${new_cred}" \
-                '(.inbounds[].users[] | select(.name | startswith($p + "-"))).password = $pw' \
+                '(.inbounds[].users[] | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))).password = $pw' \
                 || { msg_err "修改凭据失败：$(basename "${frag}")"; return 1; }
         else
             # HY2 / Trojan / AnyTLS：密码即凭据，换新 UUID 当密码（与部署时约定一致）
             new_cred="$("${SB_BIN}" generate uuid 2>/dev/null || true)"
             [[ -z "${new_cred}" ]] && { msg_err "生成 UUID 失败。"; return 1; }
             jq_update_inplace "${frag}" --arg p "${prefix}" --arg pw "${new_cred}" \
-                '(.inbounds[].users[] | select(.name | startswith($p + "-"))).password = $pw' \
+                '(.inbounds[].users[] | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))).password = $pw' \
                 || { msg_err "修改凭据失败：$(basename "${frag}")"; return 1; }
         fi
         msg_ok "  已更换用户 ${prefix} 在 [$(basename "${frag}")] 的凭据。"
@@ -1290,7 +1551,7 @@ add_user_single_proto_cli() {
         msg_err "用户名只允许字母、数字、下划线。"
         return 1
     fi
-    if jq -e --arg p "${uname}" '[.inbounds[]?.users[]? | select(.name | startswith($p + "-"))] | length > 0' "${frag}" >/dev/null 2>&1; then
+    if jq -e --arg p "${uname}" '[.inbounds[]?.users[]? | select(((.name // .username // "") | startswith($p + "-")) or ((.username // "") == $p))] | length > 0' "${frag}" >/dev/null 2>&1; then
         msg_err "用户 ${uname} 已在该协议存在。"
         return 1
     fi
@@ -1299,10 +1560,25 @@ add_user_single_proto_cli() {
     [[ -z "${uuid}" ]] && { msg_err "生成 UUID 失败。"; return 1; }
     # 按该分片已有用户的形状补新用户
     if [[ "${ftype}" == "shadowsocks" ]]; then
-        pass="$(openssl rand -base64 16 2>/dev/null || head -c 16 /dev/urandom | base64 | tr -d '\n')"
-        user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg pw "${pass}" '{name:$n, password:$pw}')"
+        # 第三批：SS 经典用普通密码（UUID 串），只有 SS2022 才用 16 字节密钥
+        if [[ "$(basename "${frag}")" == "15_shadowsocks_classic_inbounds.json" ]]; then
+            user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg pw "${uuid}" '{name:$n, password:$pw}')"
+        else
+            pass="$(openssl rand -base64 16 2>/dev/null || head -c 16 /dev/urandom | base64 | tr -d '\n')"
+            user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg pw "${pass}" '{name:$n, password:$pw}')"
+        fi
     elif [[ "${ftype}" == "vless" ]]; then
-        user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg u "${uuid}" '{name:$n, uuid:$u, flow:"xtls-rprx-vision"}')"
+        # 第三批：VLESS-WS 用户无 flow（vision 只用于 TCP 直连），其余 vless 照旧
+        if [[ "$(jq -r '.inbounds[0].transport.type // "tcp"' "${frag}" 2>/dev/null)" == "ws" ]]; then
+            user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg u "${uuid}" '{name:$n, uuid:$u}')"
+        else
+            user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg u "${uuid}" '{name:$n, uuid:$u, flow:"xtls-rprx-vision"}')"
+        fi
+    elif [[ "${ftype}" == "vmess" ]]; then
+        user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg u "${uuid}" '{name:$n, uuid:$u, alterId: 0}')"
+    elif [[ "${ftype}" == "naive" ]]; then
+        # 第三批：naive 用户结构没有 name 字段（sing-box 1.14.6 只认 username+password），身份即 username
+        user_obj="$(jq -n -c --arg u "${uname}" --arg pw "${uuid}" '{username:$u, password:$pw}')"
     elif [[ "${ftype}" == "tuic" ]]; then
         user_obj="$(jq -n -c --arg n "${uname}-${suffix}" --arg u "${uuid}" --arg pw "${uuid}" '{name:$n, uuid:$u, password:$pw}')"
     else
@@ -1311,6 +1587,10 @@ add_user_single_proto_cli() {
     if ! jq_update_inplace "${frag}" --argjson u "${user_obj}" '.inbounds[0].users += [$u]'; then
         msg_err "写入用户失败。"
         return 1
+    fi
+    # 第三批：ShadowTLS 分片还要把新用户同步进内层 SS（内外用同一凭据），否则新用户连不上
+    if [[ "${ftype}" == "shadowtls" ]]; then
+        jq_update_inplace "${frag}" --argjson u "${user_obj}" '.inbounds[1].users += [$u]' || { msg_err "同步内层 SS 用户失败。"; return 1; }
     fi
     msg_warn "注意：用户 ${uname} 仅在 [${tag}] 协议可用，未同步到其他协议。"
     rebuild_and_restart_singbox || return 1

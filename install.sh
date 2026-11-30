@@ -104,7 +104,7 @@ if [[ -f "${INSTALL_HOME}/.first-run" ]]; then
     if ! compgen -G "${SB_FRAG_DIR}/"*inbounds.json >/dev/null 2>&1; then
         echo ""
         msg_ok "安装完成！接下来推荐这样上手："
-        echo "  1) 选 2 一键部署协议 → 选 1 一键全装六协议（免域名主力 + 跨洋提速一次到位）"
+        echo "  1) 选 2 一键部署协议 → 选 1 一键全装十一协议（免域名主力 + 跨洋提速一次到位）"
         echo "  2) 选 1 安装网页管理面板（手机可视化管理）"
         echo "  3) 只想装一个协议：选 2 → 选 2 装 Reality，或选 3 装 Hysteria2"
     fi
@@ -128,12 +128,12 @@ main_menu() {
         echo -e "\033[1;36m lgw-box · sing-box 轻量管理套件 (CLI 终端与 HTTPS 网页双端互通)\033[0m"
         echo -e "\033[32m 快捷命令: [lgw]  |  版本: ${cur_ver}  |  sing-box: [${sb_st}]  |  网页面板: [${panel_st}]\033[0m"
         echo -e "\033[31m--------------------------------------------------------------\033[0m"
-        echo -e " 小白提示：日常自用无需买域名！选 [2. 一键部署协议] → 选 1 全装六协议即可稳用；"
+        echo -e " 小白提示：日常自用无需买域名！选 [2. 一键部署协议] → 选 1 全装十一协议即可稳用；"
         echo -e " 只想装一个也行（选 2 装 Reality、选 3 装 Hysteria2）；喜欢网页可视化直接装 [1]。"
         echo -e "\033[31m==============================================================\033[0m"
         echo -e "\033[32m 1. [网页管理面板] 安装 / 管理 HTTP/HTTPS 网页控制台 (含一键建节点 & 自定义证书)\033[0m"
-        echo -e "\033[33m 2. [一键部署协议] 一键全装六协议 / 只装 VLESS + Reality / 只装 Hysteria2\033[0m"
-        echo -e "\033[33m 3. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS / Shadowsocks 2022 或删除单个节点\033[0m"
+        echo -e "\033[33m 2. [一键部署协议] 一键全装十一协议 / 只装 VLESS + Reality / 只装 Hysteria2\033[0m"
+        echo -e "\033[33m 3. [扩展协议管理] 部署 TUIC / Trojan / AnyTLS / SS2022 / VMess / SS经典 / VLESS-WS / Naive / ShadowTLS 或删除单个节点\033[0m"
         echo -e "\033[33m 4. [用户与订阅]   查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅\033[0m"
         echo -e "\033[33m 5. [网络内核调优] 一键开启 BBR + FQ 并放大 32MB TCP/UDP 缓冲区\033[0m"
         echo -e "\033[33m 6. [证书与分流]   申请域名证书 / Socks5 落地分流 / 端口跳跃 / 屏蔽 BT\033[0m"
@@ -171,9 +171,9 @@ main_menu() {
     done
 }
 
-# 一键部署协议子菜单（主菜单 2）：1 全装六协议，2 只装 Reality，3 只装 Hysteria2
+# 一键部署协议子菜单（主菜单 2）：1 全装十一协议，2 只装 Reality，3 只装 Hysteria2
 deploy_protocols_menu() {
-    echo " 1) 一键部署全部协议（6 协议一次装完，回车即默认）"
+    echo " 1) 一键部署全部协议（11 协议一次装完，回车即默认）"
     echo " 2) [默认主力推荐] 一键部署 VLESS + Reality + Vision（免域名、在常见检测下抗封锁较好）"
     echo " 3) [跨洋高速档位] 一键部署 Hysteria2 速度档（免域名可用/UDP抗丢包满速）"
     echo " 0) 返回主菜单"

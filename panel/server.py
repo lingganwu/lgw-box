@@ -125,6 +125,12 @@ PROTO_SUFFIX_MAP = {
     "08_shadowsocks_inbounds.json": ("shadowsocks", "Shadowsocks_2022", False),
     "09_tuic_inbounds.json": ("tuic", "TUIC_v5", False),
     "13_anytls_inbounds.json": ("anytls", "AnyTLS", False),
+    # 第三批（协议扩展）：VMess、SS 经典、VLESS+WS、Naive、ShadowTLS
+    "14_vmess_inbounds.json": ("vmess", "VMess", False),
+    "15_shadowsocks_classic_inbounds.json": ("shadowsocks", "Shadowsocks_Classic", False),
+    "16_vless_ws_inbounds.json": ("vless", "VLESS_WS", False),
+    "17_naive_inbounds.json": ("naive", "Naive", False),
+    "18_shadowtls_inbounds.json": ("shadowtls", "ShadowTLS", False),
 }
 
 # Shadowsocks 2022：2022-blake3-aes-128-gcm 的密钥必须是精确 16 字节 base64
@@ -132,6 +138,13 @@ PROTO_SUFFIX_MAP = {
 #  见 tunnelhq 实测：invalid key length for 2022-blake3-aes-128-gcm, expecting 16 bytes）
 SS2022_METHOD = "2022-blake3-aes-128-gcm"
 SS2022_KEY_BYTES = 16
+# 第三批：SS 经典默认加密方法（AEAD，客户端通用）；ShadowTLS 内层 SS 与客户端
+# detour 出站共用该方法。ShadowTLS 分片含两个入站：外层 shadowtls（detour 到内层）
+# 与仅监听 127.0.0.1 的内层 SS（标签 _SHADOWTLS_INNER_TAG，面板节点收集/总览要跳过它，
+# 它不是可直接用的节点）；客户端外层出站标签前缀 _SHADOWTLS_TRANSPORT_PREFIX + 用户名。
+SS_CLASSIC_METHOD = "aes-128-gcm"
+_SHADOWTLS_INNER_TAG = "ShadowTLS-SS"
+_SHADOWTLS_TRANSPORT_PREFIX = "ShadowTLS-t-"
 
 
 def _new_ss2022_key() -> str:
@@ -2558,9 +2571,14 @@ def sub_urls(token: str) -> dict:
 def _ss_client_password(inbound: dict, user: dict) -> str:
     """H2（副总监）：多用户 SS-2022 客户端密码须是 <serverPSK>:<userPSK>（sing-box 1.14 要求）。
     分片顶层 password 是服务端 PSK，users[].password 是用户密钥；仅当两者都存在且不等
-    时才拼。单用户（首用户密码=服务端 PSK）或无顶层 PSK 时原样返回用户密钥。"""
-    srv = (inbound.get("password") or "").strip()
+    时才拼。单用户（首用户密码=服务端 PSK）或无顶层 PSK 时原样返回用户密钥。
+    注意：复合密码只适用于 2022-blake3 方法；SS 经典（aes-*-gcm 等）没有服务端 PSK
+    机制，顶层 password 只是首用户密码的复本，拼复合密码反而连不上——经典直接返回用户密钥。"""
+    method = (inbound.get("method") or "")
     usr = (user.get("password") or "").strip()
+    if not method.startswith("2022-blake3"):
+        return usr
+    srv = (inbound.get("password") or "").strip()
     if srv and usr and srv != usr:
         return f"{srv}:{usr}"
     return usr
@@ -2617,10 +2635,42 @@ def _client_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
         return {"type": "anytls", "tag": tag, "server": host, "server_port": port,
                 "password": user.get("password", ""),
                 "tls": {"enabled": True, "server_name": sni}}
+    if proto == "vmess":
+        return {"type": "vmess", "tag": tag, "server": host, "server_port": port,
+                "uuid": user.get("uuid", ""), "security": "auto", "alter_id": 0}
+    if proto == "naive":
+        return {"type": "naive", "tag": tag, "server": host, "server_port": port,
+                "username": user.get("username") or user.get("name") or "",
+                "password": user.get("password", ""),
+                "tls": {"enabled": True, "server_name": sni}}
+    if proto == "shadowtls":
+        # 第三批：ShadowTLS 是双层结构——客户端先由 shadowtls 外层出站（见
+        # _shadowtls_transport_outbound）建外层，再由 SS 出站经 detour 走内层。
+        # 内外两层用同一用户凭据（部署时内外用户密码写同一个），所以这里返回的
+        # SS 出站密码就是用户密码；detour 指向该用户的专属外层出站（标签按用户名区分，
+        # 多用户不能共用一个外层出站——外层密码是 per-user 的）。
+        uname = user.get("name") or user.get("username") or "default"
+        return {"type": "shadowsocks", "tag": tag, "server": host, "server_port": port,
+                "method": SS_CLASSIC_METHOD, "password": user.get("password", ""),
+                "detour": f"{_SHADOWTLS_TRANSPORT_PREFIX}{uname}"}
     if proto == "shadowsocks":
         return {"type": "shadowsocks", "tag": tag, "server": host, "server_port": port,
                 "method": ib.get("method", SS2022_METHOD), "password": _ss_client_password(ib, user)}
     return None
+
+
+def _shadowtls_transport_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
+    """ShadowTLS 外层出站（per-user）：与 _client_outbound 返回的内层 SS 出站配对，
+    SS 出站的 detour 指向这里的标签。密码是该用户的凭据（与内层 SS 密码相同）。"""
+    if ib.get("type") != "shadowtls":
+        return None
+    port = ib.get("listen_port", "")
+    hs = ((ib.get("handshake") or {}).get("server") or "").strip()
+    uname = user.get("name") or user.get("username") or "default"
+    return {"type": "shadowtls", "tag": f"{_SHADOWTLS_TRANSPORT_PREFIX}{uname}",
+            "server": public_ip, "server_port": port, "version": 3,
+            "password": user.get("password", ""),
+            "tls": {"enabled": True, "server_name": hs or "www.bing.com"}}
 
 
 def _inbound_users(fname: str, ib: dict) -> list:
@@ -2650,6 +2700,9 @@ def _collect_nodes() -> list:
             for ib in doc.get("inbounds", []):
                 if ib.get("type") in ("socks", "direct", "mixed", "tun"):
                     continue
+                # 第三批：ShadowTLS 内层 SS（仅 127.0.0.1）不是可直接用的节点，跳过
+                if ib.get("tag") == _SHADOWTLS_INNER_TAG:
+                    continue
                 for u in _inbound_users(jf.name, ib):
                     nodes.append((ib, u))
     return nodes
@@ -2676,6 +2729,8 @@ def _yaml_flow(obj):
 def _mihomo_yaml(nodes, public_ip: str) -> str:
     lines = ["# lgw-box 订阅（Mihomo / Clash）"]
     skipped_anytls = 0
+    skipped_naive = 0
+    skipped_shadowtls = 0
     proxies = []
     for ib, u in nodes:
         proto = ib.get("type", "")
@@ -2701,7 +2756,22 @@ def _mihomo_yaml(nodes, public_ip: str) -> str:
                 sids = reality.get("short_id") or [""]
                 sid = next((x for x in sids if x), "")
                 p["reality-opts"] = {"public-key": pbk, "short-id": sid}
+            # 第三批：VLESS+WS 入站的 transport 是 ws，mihomo 用 network: ws + ws-opts
+            net = (ib.get("transport") or {}).get("type", "tcp")
+            if net == "ws":
+                p["network"] = "ws"
+                p["ws-opts"] = {"path": ((ib.get("transport") or {}).get("path") or "/")}
             proxies.append(p)
+        elif proto == "vmess":
+            proxies.append({"name": name, "type": "vmess", "server": host, "port": port,
+                            "uuid": u.get("uuid", ""), "alterId": 0, "cipher": "auto",
+                            "tls": False, "udp": True})
+        elif proto == "naive":
+            # 第三批：mihomo 1.19.34 不支持 naive（-t 报 unsupport proxy type: naive），跳过
+            skipped_naive += 1
+        elif proto == "shadowtls":
+            # 第三批：mihomo 1.19.34 不支持 shadowtls（-t 报 unsupport proxy type: shadowtls），跳过
+            skipped_shadowtls += 1
         elif proto == "hysteria2":
             proxies.append({"name": name, "type": "hysteria2", "server": host, "port": port,
                             "password": u.get("password", ""), "sni": sni or "www.bing.com",
@@ -2726,6 +2796,10 @@ def _mihomo_yaml(nodes, public_ip: str) -> str:
             skipped_anytls += 1
     if skipped_anytls:
         lines.append(f"# 注意：AnyTLS 节点 Mihomo 不支持，已跳过 {skipped_anytls} 个")
+    if skipped_naive:
+        lines.append(f"# 注意：Naive 节点 Mihomo 不支持，已跳过 {skipped_naive} 个（可用 sing-box 订阅）")
+    if skipped_shadowtls:
+        lines.append(f"# 注意：ShadowTLS 节点 Mihomo 不支持，已跳过 {skipped_shadowtls} 个（可用 sing-box 订阅）")
     lines.append("proxies:")
     if not proxies:
         lines.append("  []")
@@ -2759,6 +2833,13 @@ def build_sub_content(fmt: str) -> tuple[str, str, bytes]:
                     ob["tag"] = f"{_t}-{_uname}"
                 _seen_tags.add(ob["tag"])
                 outbounds.append(ob)
+                # 第三批：ShadowTLS 每个用户还要一个专属外层出站（SS 出站经 detour 走它），
+                # 标签按用户名区分，多用户不能共用（外层密码是 per-user 的）。
+                if ib.get("type") == "shadowtls":
+                    _tob = _shadowtls_transport_outbound(ib, u, pub_ip)
+                    if _tob and _tob["tag"] not in _seen_tags:
+                        _seen_tags.add(_tob["tag"])
+                        outbounds.append(_tob)
         tags = [o["tag"] for o in outbounds]
         cfg = {
             "log": {"level": "warn", "timestamp": True},
@@ -3544,9 +3625,15 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
             if "/" in sni or " " in sni:
                 return False, "SNI 格式不合法"
             tls = ib.get("tls", {})
-            if not tls.get("enabled"):
+            if proto == "shadowtls":
+                # 第三批：ShadowTLS 无 TLS 字段，SNI 位改的是握手域名 handshake.server
+                hs = ib.setdefault("handshake", {})
+                old = hs.get("server", "")
+                hs["server"] = sni
+                changed.append(f"握手域名 {old} → {sni}")
+            elif not tls.get("enabled"):
                 return False, "该节点未启用 TLS，无法改 SNI"
-            if tls.get("reality", {}).get("enabled"):
+            elif tls.get("reality", {}).get("enabled"):
                 old = tls.get("server_name", "")
                 tls["server_name"] = sni
                 tls["reality"]["handshake"]["server"] = sni
@@ -3575,14 +3662,16 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
             users = ib.get("users", [])
             if not users:
                 return False, "该节点没有用户，无法改密码"
-            if proto == "vless":
+            if proto in ("vless", "vmess"):
                 for u in users:
                     u["uuid"] = uuid_v4()
                 changed.append(f"已为 {len(users)} 个用户更换 UUID")
             elif proto == "shadowsocks":
+                # 第三批：SS 经典换普通密码（UUID 串），只有 SS2022 才换 16 字节密钥
+                _is2022 = (ib.get("method") or "").startswith("2022-blake3")
                 for u in users:
-                    u["password"] = _new_ss2022_key()
-                changed.append(f"已为 {len(users)} 个用户更换 SS2022 密钥")
+                    u["password"] = _new_ss2022_key() if _is2022 else uuid_v4()
+                changed.append(f"已为 {len(users)} 个用户更换 {'SS2022 密钥' if _is2022 else 'SS 经典密码'}")
             elif proto == "tuic":
                 for u in users:
                     u["password"] = new_pwd
@@ -3591,6 +3680,20 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
                 for u in users:
                     u["password"] = new_pwd
                 changed.append(f"已为 {len(users)} 个用户更换密码")
+            # 第三批：ShadowTLS 改密码后内层 SS 密码也要同步（内外用同一凭据）
+            _sync_shadowtls_inner(doc)
+        if "path" in fields and str(fields["path"]).strip() != "":
+            # 第三批：VLESS-WS 的 WS 路径可改（只对 transport=ws 的 vless 入站有效）
+            if proto != "vless" or (ib.get("transport") or {}).get("type") != "ws":
+                return False, "只有 VLESS-WS 节点能改 WS 路径"
+            _np = str(fields["path"]).strip()
+            if not _np.startswith("/"):
+                _np = "/" + _np
+            if " " in _np or "?" in _np or "#" in _np:
+                return False, "WS 路径格式不合法（以 / 开头，不含空格与 ?#）"
+            _old_p = (ib.get("transport") or {}).get("path", "")
+            ib.setdefault("transport", {})["path"] = _np
+            changed.append(f"WS 路径 {_old_p} → {_np}")
         # 节点元数据（备注/流量上限/到期日）：只写 sidecar，不动分片；只改这些时不重启
         _meta_changed = []
         if meta_kw:
@@ -3957,6 +4060,221 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         }
         _atomic_write_json(target_f, doc)
         open_firewall_port(port, "tcp")
+    elif proto == "vmess":
+        # 第三批：VMess（UUID 体系，alterId 固定 0）
+        target_name = "14_vmess_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "vmess",
+                    "tag": "VMess",
+                    "listen": "::",
+                    "listen_port": port,
+                    "users": [{"name": f"{p}-VMess", "uuid": _tuic_uuid(c), "alterId": 0} for p, c in base_users],
+                }
+            ]
+        }
+        _atomic_write_json(target_f, doc)
+        open_firewall_port(port, "tcp")
+
+    elif proto == "ssclassic":
+        # 第三批：Shadowsocks 经典（aes-128-gcm，普通密码；与 SS2022 分开的独立节点）
+        target_name = "15_shadowsocks_classic_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖并为全部用户换新密码", {"confirm_required": True, "existing": _cf}
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        ss_users = [{"name": f"{p}-Shadowsocks_Classic", "password": c} for p, c in base_users]
+        # 保留本分片已有的协议专属用户（与 SS2022 分支同一逻辑）：get_base_users 只取首个分片，
+        # 直接覆盖会把仅存在于本协议的用户静默丢掉
+        if old_raw:
+            try:
+                _old_doc = json.loads(old_raw.decode("utf-8"))
+                _have = {_strip_proto_suffix(u["name"], "Shadowsocks_Classic") for u in ss_users}
+                for _u in _old_doc.get("inbounds", [{}])[0].get("users", []):
+                    _pfx = _strip_proto_suffix(_u.get("name") or "", "Shadowsocks_Classic")
+                    if _pfx and _pfx not in _have:
+                        ss_users.append({"name": f"{_pfx}-Shadowsocks_Classic",
+                                         "password": _u.get("password", "") or uuid_v4()})
+                        _have.add(_pfx)
+            except Exception:
+                pass
+        doc = {
+            "inbounds": [
+                {
+                    "type": "shadowsocks",
+                    "tag": "Shadowsocks-Classic",
+                    "listen": "::",
+                    "listen_port": port,
+                    "method": SS_CLASSIC_METHOD,
+                    # 顶层 password 是首用户密码的复本（SS2022 分支同一机制）；
+                    # 经典没有服务端 PSK 复合密码，_ss_client_password 只对 2022-blake3 拼复合
+                    "password": ss_users[0]["password"] if ss_users else uuid_v4(),
+                    "users": ss_users,
+                }
+            ]
+        }
+        _atomic_write_json(target_f, doc)
+        open_firewall_port(port, "tcp")
+        open_firewall_port(port, "udp")
+
+    elif proto == "vless-ws":
+        # 第三批：VLESS + WebSocket + TLS（可走 CDN、标准 443 思路；用户无 flow，WS 不用 vision）
+        target_name = "16_vless_ws_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        ws_path = (payload.get("path") or "").strip()
+        if ws_path:
+            if not ws_path.startswith("/"):
+                ws_path = "/" + ws_path
+            if " " in ws_path or "?" in ws_path or "#" in ws_path:
+                return False, "WS 路径格式不合法（以 / 开头，不含空格与 ?#）", {}
+        else:
+            ws_path = "/" + secrets.token_hex(4)
+        c_path, k_path, sni_val = _pick_node_tls()
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "vless",
+                    "tag": "VLESS-WS",
+                    "listen": "::",
+                    "listen_port": port,
+                    "users": [{"name": f"{p}-VLESS_WS", "uuid": _tuic_uuid(c)} for p, c in base_users],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": sni_val,
+                        "certificate_path": c_path,
+                        "key_path": k_path,
+                    },
+                    "transport": {"type": "ws", "path": ws_path},
+                }
+            ]
+        }
+        _atomic_write_json(target_f, doc)
+        open_firewall_port(port, "tcp")
+
+    elif proto == "naive":
+        # 第三批：NaiveProxy（username + password，走 TLS；mihomo 不支持，只进 sing-box 订阅）
+        target_name = "17_naive_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        c_path, k_path, sni_val = _pick_node_tls()
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "naive",
+                    "tag": "Naive",
+                    "listen": "::",
+                    "listen_port": port,
+                    # 注意：sing-box 1.14.6 的 naive 用户结构只有 username+password，
+                    # 没有 name 字段；多写 name 会导致 sing-box check 报
+                    # unknown field "name"、部署回滚（2026-12-01 e2e 实测）。
+                    "users": [{"username": p, "password": c} for p, c in base_users],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": sni_val,
+                        "certificate_path": c_path,
+                        "key_path": k_path,
+                    },
+                    "network": "tcp",
+                }
+            ]
+        }
+        _atomic_write_json(target_f, doc)
+        open_firewall_port(port, "tcp")
+
+    elif proto == "shadowtls":
+        # 第三批：ShadowTLS v3（双层：外层 shadowtls + 内层 SS，内外用同一用户凭据；
+        # 内层 SS 只监听 127.0.0.1，端口随机、不与任何已有分片端口冲突）
+        target_name = "18_shadowtls_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        hs = (payload.get("sni") or "www.bing.com").strip()
+        if not hs or "/" in hs or " " in hs:
+            return False, "握手域名格式不合法（如 www.bing.com）", {}
+        _inner_port = 0
+        for _ in range(50):
+            _cand = secrets.randbelow(10000) + 40000
+            if _cand != port and not check_port_conflict(_cand, target_name):
+                _inner_port = _cand
+                break
+        if not _inner_port:
+            return False, "内层端口随机分配失败（40000-49999 均被占用），请稍后重试", {}
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "shadowtls",
+                    "tag": "ShadowTLS",
+                    "listen": "::",
+                    "listen_port": port,
+                    "version": 3,
+                    "users": [{"name": f"{p}-ShadowTLS", "password": c} for p, c in base_users],
+                    "handshake": {"server": hs, "server_port": 443},
+                    "detour": _SHADOWTLS_INNER_TAG,
+                },
+                {
+                    "type": "shadowsocks",
+                    "tag": _SHADOWTLS_INNER_TAG,
+                    "listen": "127.0.0.1",
+                    "listen_port": _inner_port,
+                    "method": SS_CLASSIC_METHOD,
+                    "password": base_users[0][1] if base_users else uuid_v4(),
+                    "users": [{"name": f"{p}-ShadowTLS", "password": c} for p, c in base_users],
+                },
+            ]
+        }
+        _atomic_write_json(target_f, doc)
+        open_firewall_port(port, "tcp")
     else:
         return False, "未知协议类型", {}
 
@@ -3989,9 +4307,9 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         merge_and_validate()
         _ok_r, _err_r = _restart_singbox_verified()
         return False, f"重启 sing-box 失败，未生效、已还原旧配置：{svc_err}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）"), {}
-    if proto in ("reality", "trojan", "anytls"):
+    if proto in ("reality", "trojan", "anytls", "vmess", "vless-ws", "naive", "shadowtls"):
         p_label = f"TCP {port}"
-    elif proto == "shadowsocks":
+    elif proto in ("shadowsocks", "ssclassic"):
         p_label = f"TCP/UDP {port}"
     else:
         p_label = f"UDP {port}"
@@ -4209,6 +4527,30 @@ def build_uri(inbound: dict, user: dict, public_ip: str) -> str:
         # 锁定 #3：不再带 insecure=
         return f"anytls://{pwd}@{host}:{port}?peer={sni_q}&sni={sni_q}#{remark}"
 
+    if proto == "vmess":
+        # 第三批：标准 v2ray VMess 链接（base64 JSON，v=2）；IPv6 地址去括号后放进 JSON
+        _add = host[1:-1] if host.startswith("[") and host.endswith("]") else host
+        _vm = {"v": "2", "ps": uname, "add": _add, "port": str(port),
+               "id": user.get("uuid", ""), "aid": "0", "scy": "auto",
+               "net": "tcp", "type": "none", "host": "", "path": "",
+               "tls": "", "sni": "", "alpn": ""}
+        return "vmess://" + base64.b64encode(
+            json.dumps(_vm, ensure_ascii=False).encode("utf-8")).decode()
+
+    if proto == "naive":
+        # 第三批：Naive 链接（naive+https 方案，用户名/密码 URL 编码）
+        _nu = urllib.parse.quote(user.get("username") or uname, safe="")
+        _np = urllib.parse.quote(user.get("password", ""), safe="")
+        return f"naive+https://{_nu}:{_np}@{host}:{port}#{remark}"
+
+    if proto == "shadowtls":
+        # 第三批：ShadowTLS 链接只含外层（version/sni/外层密码）；内层 SS 与外层用同一
+        # 用户凭据，完整双层配置见 sing-box 订阅。握手域名取入站 handshake.server。
+        _hs = ((inbound.get("handshake") or {}).get("server") or "").strip() or sni or "www.bing.com"
+        _sp = urllib.parse.quote(user.get("password", ""), safe="")
+        return (f"shadowtls://{_sp}@{host}:{port}?version=3"
+                f"&sni={urllib.parse.quote(_hs, safe='')}#{remark}")
+
     if proto == "shadowsocks":
         # F2：ss://<base64url 无填充(method:password)>@host:port#remark
         # H2：多用户时 password 用复合密码 <serverPSK>:<userPSK>
@@ -4350,8 +4692,10 @@ def _sys_resources() -> dict:
 
 
 _PROTO_LABEL = {"vless": "VLESS", "hysteria2": "Hysteria2", "shadowsocks": "SS2022",
-                "tuic": "TUIC", "trojan": "Trojan", "anytls": "AnyTLS"}
-_PROTO_ORDER = ["VLESS Reality", "VLESS TLS", "Hysteria2", "SS2022", "TUIC", "Trojan", "AnyTLS"]
+                "tuic": "TUIC", "trojan": "Trojan", "anytls": "AnyTLS",
+                "vmess": "VMess", "naive": "Naive", "shadowtls": "ShadowTLS"}
+_PROTO_ORDER = ["VLESS Reality", "VLESS TLS", "VLESS WS", "Hysteria2", "SS2022", "SS经典",
+                "TUIC", "Trojan", "AnyTLS", "VMess", "Naive", "ShadowTLS"]
 
 
 def _node_summary(inbounds: list) -> dict:
@@ -4363,7 +4707,15 @@ def _node_summary(inbounds: list) -> dict:
         t = ib.get("type", "")
         label = _PROTO_LABEL.get(t, t or "未知")
         if t == "vless":
-            label = "VLESS Reality" if ib.get("security") == "reality" else "VLESS TLS"
+            # 第三批：VLESS+WS 单独分组（transport=ws），不跟 VLESS TLS 混
+            if (ib.get("transport") or "") == "ws":
+                label = "VLESS WS"
+            else:
+                label = "VLESS Reality" if ib.get("security") == "reality" else "VLESS TLS"
+        elif t == "shadowsocks":
+            # 第三批：SS 经典（非 2022-blake3 方法）单独分组，不跟 SS2022 混
+            if not (ib.get("method") or "").startswith("2022-blake3"):
+                label = "SS经典"
         g = groups.setdefault(label, {"label": label, "count": 0, "ports": []})
         g["count"] += 1
         p = ib.get("port")
@@ -4452,6 +4804,9 @@ def collect_dashboard(pub: str = "") -> dict:
                 proto = ib.get("type", "")
                 if proto in ("socks", "direct", "mixed", "tun"):
                     continue
+                # 第三批：ShadowTLS 内层 SS（仅 127.0.0.1）不是可直接用的节点，跳过
+                if ib.get("tag") == _SHADOWTLS_INNER_TAG:
+                    continue
                 tls = ib.get("tls", {})
                 sec = "reality" if tls.get("reality", {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
                 users = []
@@ -4475,7 +4830,12 @@ def collect_dashboard(pub: str = "") -> dict:
                     "tag": ib.get("tag", jf.stem),
                     "port": ib.get("listen_port", "-"),
                     "security": sec,
-                    "sni": tls.get("server_name", ""),
+                    # 第三批：ShadowTLS 无 tls 字段，握手域名是 handshake.server，放 sni 位显示
+                    "sni": tls.get("server_name", "") or ((ib.get("handshake") or {}).get("server") or ""),
+                    # 第三批：节点总览分组用（VLESS-WS 与 SS 经典要单独分组）
+                    "transport": (ib.get("transport") or {}).get("type", "tcp"),
+                    "ws_path": (ib.get("transport") or {}).get("path", ""),
+                    "method": ib.get("method", ""),
                     "up_mbps": ib.get("down_mbps"),
                     "down_mbps": ib.get("up_mbps"),
                     "users": users,
@@ -4547,11 +4907,43 @@ def make_user_obj(fname: str, proto: str, prefix: str, cred: str, existing: list
         return {"name": full, "password": cred}
     if proto == "tuic":
         return {"name": full, "uuid": _tuic_uuid(cred), "password": cred}
+    if proto == "vmess":
+        # 第三批：VMess 用户只有 uuid + alterId（alterId 固定 0，1.14 已废弃该字段的非零值）
+        return {"name": full, "uuid": _tuic_uuid(cred), "alterId": 0}
+    if proto == "naive":
+        # 第三批：Naive 用户是 username + password（username 取用户前缀）。
+        # 注意：sing-box 1.14.6 的 naive 用户结构没有 name 字段，多写会导致
+        # sing-box check 报 unknown field "name"；身份识别用 username。
+        return {"username": prefix, "password": cred}
+    if proto == "shadowtls":
+        # 第三批：ShadowTLS 用户只有 password；内外两层用同一凭据，
+        # 内层 SS 用户由 _sync_shadowtls_inner() 从外层用户同步（不由这里写）。
+        return {"name": full, "password": cred}
     if proto == "shadowsocks":
+        if suffix == "Shadowsocks_Classic":
+            # 第三批：SS 经典凭据是普通密码（UUID 串当密码也行），不是 16 字节 base64 密钥
+            return {"name": full, "password": cred}
         # F2：SS2022 凭据必须是合法 16 字节 base64 密钥，不是就现生成一个
         key = cred if _is_ss2022_key(cred) else _new_ss2022_key()
         return {"name": full, "password": key}
     return {"name": full, "uuid": cred}
+
+
+def _sync_shadowtls_inner(doc: dict) -> None:
+    """第三批：ShadowTLS 分片的内层 SS 用户与外层用户保持一致（同名同密码）。
+    内层 SS 只认密码，名字仅作标识；顶层 password 取首用户密码（与 SS2022 分片同一机制）。
+    加/删/轮换用户后调一次，外层用户变了内层跟着变，否则新用户连不上、旧用户删不掉。"""
+    inbounds = doc.get("inbounds", [])
+    if len(inbounds) < 2:
+        return
+    outer = inbounds[0]
+    inner = inbounds[1]
+    if outer.get("type") != "shadowtls" or inner.get("tag") != _SHADOWTLS_INNER_TAG:
+        return
+    inner["users"] = [{"name": u.get("name", ""), "password": u.get("password", "")}
+                      for u in outer.get("users", [])]
+    if inner["users"]:
+        inner["password"] = inner["users"][0]["password"]
 
 
 def _name_matches(stored: str, typed: str) -> bool:
@@ -4564,6 +4956,14 @@ def _name_matches(stored: str, typed: str) -> bool:
         return False
     s = stored or ""
     return s == typed or s.startswith(typed + "-")
+
+
+def _user_matches(u: dict, typed: str) -> bool:
+    """用户匹配（第三批 Naive）：naive 入站用户没有 name 字段（sing-box 1.14.6
+    naive user 结构只认 username+password），其身份就是 username；其余协议用 name。"""
+    if not typed:
+        return False
+    return _name_matches(u.get("name") or "", typed) or _name_matches(u.get("username") or "", typed)
 
 
 def _resolve_user_scope(payload: dict) -> tuple[list, str]:
@@ -4605,7 +5005,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
             for f in files:
                 doc = json.loads(backups[f].decode("utf-8"))
                 users = doc["inbounds"][0].get("users", [])
-                if any(_name_matches(u.get("name") or "", name) for u in users):
+                if any(_user_matches(u, name) for u in users):
                     conflicted.append(f.name)
             if conflicted:
                 return False, f"用户 '{name}' 已存在于节点 [{', '.join(conflicted)}]，请换个用户名或先删除旧用户"
@@ -4616,6 +5016,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 ib = doc["inbounds"][0]
                 users = ib.setdefault("users", [])
                 users.append(make_user_obj(f.name, ib.get("type", ""), name, cred, users))
+                _sync_shadowtls_inner(doc)
                 _atomic_write_json(f, doc)
                 added += 1
 
@@ -4629,7 +5030,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 users = ib.get("users", [])
                 filtered = [
                     u for u in users
-                    if not ((pfx and _name_matches(u.get("name") or "", pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)))
+                    if not ((pfx and _user_matches(u, pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)))
                 ]
                 # 只有真正会把该节点删空时才拒绝；要删的用户不在此节点时不拦
                 if users and len(filtered) == 0:
@@ -4639,6 +5040,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 if len(filtered) != len(users):
                     deleted += 1
                 ib["users"] = filtered
+                _sync_shadowtls_inner(doc)
                 _atomic_write_json(f, doc)
 
         elif action == "rotate":
@@ -4655,13 +5057,18 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 users = ib.get("users", [])
                 hit = False
                 for u in users:
-                    if (pfx and _name_matches(u.get("name") or "", pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)):
+                    if (pfx and _user_matches(u, pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)):
                         proto = ib.get("type", "")
-                        if proto == "vless":
+                        if proto in ("vless", "vmess"):
                             u["uuid"] = uuid_v4()
                             new_creds.append(u["uuid"])
                         elif proto == "shadowsocks":
-                            u["password"] = _new_ss2022_key()
+                            # 第三批：SS 经典轮换用普通密码（UUID 串），只有 SS2022 才换 16 字节密钥
+                            _sfx2 = PROTO_SUFFIX_MAP.get(f.name, ("", "", False))[1]
+                            if _sfx2 == "Shadowsocks_Classic":
+                                u["password"] = uuid_v4()
+                            else:
+                                u["password"] = _new_ss2022_key()
                             new_creds.append(u["password"])
                         else:
                             u["password"] = uuid_v4()
@@ -4685,6 +5092,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                         hit = True
                 if hit:
                     rotated.append(ib.get("tag", f.name))
+                    _sync_shadowtls_inner(doc)
                     _atomic_write_json(f, doc)
             if not rotated:
                 return False, f"未在{'全部协议' if scope == 'all' else scope}找到用户 '{pfx or cred}'"
@@ -5049,6 +5457,28 @@ button:active{transform:translateY(0);}
 <label class="fld"><span class="fld-t">AnyTLS 端口（40000-49999 随机）</span><input id="aPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
 <button class="b-pri" data-act="quick-create" data-proto="anytls">一键部署 AnyTLS</button>
 </div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">VMess 端口（40000-49999 随机）</span><input id="vPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="vmess">一键部署 VMess</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">SS 经典端口（40000-49999 随机）</span><input id="scPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="ssclassic">一键部署 SS 经典</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">VLESS-WS 端口（40000-49999 随机）</span><input id="wPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<label class="fld"><span class="fld-t">WS 路径（留空随机）</span><input id="wPath" placeholder="/随机" style="width:110px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="vless-ws">一键部署 VLESS-WS</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">Naive 端口（40000-49999 随机）</span><input id="nPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="naive">一键部署 Naive</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">ShadowTLS 端口（40000-49999 随机）</span><input id="stPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<label class="fld" style="width:200px;"><span class="fld-t">握手域名</span><input id="stSni" value="www.bing.com" placeholder="握手域名"></label>
+<button class="b-pri" data-act="quick-create" data-proto="shadowtls">一键部署 ShadowTLS</button>
+</div>
 </div>
 <details id="guideDetails" open style="margin-top:14px;">
 <summary>新手必读部署指南：协议推荐原因 & 到底要不要绑域名？</summary>
@@ -5066,11 +5496,19 @@ button:active{transform:translateY(0);}
 <p><strong>推荐原因：</strong>2022-blake3-aes-128-gcm 抗重放攻击，适合做链式代理/中转落地；多用户同端口，每用户独立密钥。</p>
 </div>
 <div class="guide-box">
+<h3>5. 第三批新增：VMess / SS 经典 / VLESS-WS / Naive / ShadowTLS</h3>
+<p><strong>VMess：</strong>UUID 体系，老客户端兼容最好（v2rayN / Shadowrocket 等都支持），特征较陈旧，不建议做主力。<br>
+<strong>SS 经典：</strong>aes-128-gcm，通用 SS 客户端都能连，适合只认 SS 的场景；与 SS2022 是两个独立节点。<br>
+<strong>VLESS-WS：</strong>VLESS 走 WebSocket + TLS，能套 CDN、用标准 443 端口、按路径分流，适合域名已接 CDN 的场景。<br>
+<strong>Naive：</strong>基于 HTTP/2 的代理，流量像正常网页浏览，抗主动探测较好；注意 Mihomo 客户端不支持 Naive（订阅里已自动跳过，用 sing-box 订阅）。<br>
+<strong>ShadowTLS：</strong>外层伪装成到大厂网站的正常 TLS 握手，内层再走 SS，隐蔽性较好；同样 Mihomo 不支持（订阅里已自动跳过，用 sing-box 订阅）。</p>
+</div>
+<div class="guide-box">
 <h3>4. 到底需不需要绑定自己的域名？</h3>
 <p>
 • <strong>90% 个人自用建议</strong>：省钱、免开 80 端口验证、不会因 90 天续签失败断网，也不必在公开 SSL 证书透明度日志（CT Log）里留下 VPS IP 的办证记录。但注意：不绑域名≠隐藏 IP——DNS 解析记录、SNI 目标站的访问日志、流量特征分析仍可能暴露 VPS IP；如需隐藏 IP，仍要配合中转/落地等手段。<br>
 • <strong>何时才绑域名？</strong>① 多机经常换 IP（改 DNS 免改客户端）；② 想消除本面板首次打开的自签提示（建议用闲置域名申请 <code>*.xxx</code> 通配符证书在下方替换，切勿使用正规主站域名）。<br>
-• <strong>为何没有 VMess？</strong>VMess 开销大且特征陈旧易被识别封端口，已淘汰。
+• <strong>VMess / SS 经典 / VLESS-WS / Naive / ShadowTLS：</strong>第三批新增协议，见下方第 5 条；VMess 适合老客户端兼容，SS 经典适合通用 SS 客户端，VLESS-WS 能走 CDN、标准 443，Naive 抗主动探测较好，ShadowTLS 伪装成正常 TLS 握手。
 </p>
 </div>
 </div>
@@ -5087,6 +5525,7 @@ button:active{transform:translateY(0);}
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">端口（留空不改）</span><input id="ePort" placeholder="端口（留空不改）" style="width:130px;"></label>
       <label class="fld"><span class="fld-t">SNI（留空不改）</span><input id="eSni" placeholder="SNI（留空不改）" style="width:220px;"></label>
+      <label class="fld"><span class="fld-t">WS 路径（仅 VLESS-WS，留空不改）</span><input id="ePath" placeholder="WS 路径（仅 VLESS-WS）" style="width:170px;"></label>
       <label class="fld"><span class="fld-t">下行 Mbps（HY2，留空不改）</span><input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;"></label>
       <label class="fld"><span class="fld-t">上行 Mbps（HY2，留空不改）</span><input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;"></label>
       <label class="fld"><span class="fld-t">新密码（留空不改；VLESS 为全部用户换 UUID）</span><input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;"></label>
@@ -5315,7 +5754,7 @@ const BASE_PATH=(()=>{if(CONFIGURED_BASE_PATH)return CONFIGURED_BASE_PATH;let p=
 function msg(t){const el=document.getElementById('toast');el.textContent=t;el.classList.remove('hidden');clearTimeout(window._tm);window._tm=setTimeout(()=>el.classList.add('hidden'),3600);}
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 // UI 创新：6 协议专属配色（VLESS 天蓝 / HY2 紫 / Trojan 绿 / SS2022 橙 / TUIC 粉 / AnyTLS 青）
-const PROTO_COLOR={vless:'#38bdf8',hysteria2:'#a78bfa',trojan:'#22c55e',shadowsocks:'#fb923c',tuic:'#f472b6',anytls:'#2dd4bf'};
+const PROTO_COLOR={vless:'#38bdf8',hysteria2:'#a78bfa',trojan:'#22c55e',shadowsocks:'#fb923c',tuic:'#f472b6',anytls:'#2dd4bf',vmess:'#eab308',naive:'#f97316',shadowtls:'#a3e635'};
 function protoColor(t){if(!t)return '#38bdf8';const k=String(t).toLowerCase();if(k.indexOf('vless')===0)return PROTO_COLOR.vless;if(k==='ss2022')return PROTO_COLOR.shadowsocks;return PROTO_COLOR[k]||'#38bdf8';}
 function protoTag(t){const c=protoColor(t);return '<span class="tag tag-proto" style="color:'+c+';background:'+c+'26;border:1px solid '+c+'55">'+esc(t)+'</span>';}
 async function req(url,opt={}){
@@ -5487,6 +5926,16 @@ async function quickCreate(proto, force){
     body={proto,port:document.getElementById('trPort').value.trim()};
   }else if(proto==='anytls'){
     body={proto,port:document.getElementById('aPort').value.trim()};
+  }else if(proto==='vmess'){
+    body={proto,port:document.getElementById('vPort').value.trim()};
+  }else if(proto==='ssclassic'){
+    body={proto,port:document.getElementById('scPort').value.trim()};
+  }else if(proto==='vless-ws'){
+    body={proto,port:document.getElementById('wPort').value.trim(),path:document.getElementById('wPath').value.trim()};
+  }else if(proto==='naive'){
+    body={proto,port:document.getElementById('nPort').value.trim()};
+  }else if(proto==='shadowtls'){
+    body={proto,port:document.getElementById('stPort').value.trim(),sni:document.getElementById('stSni').value.trim()||'www.bing.com'};
   }else{
     body={proto,port:document.getElementById('hPort').value.trim(),down_mbps:document.getElementById('hDown').value.trim()||'300',up_mbps:'100'};
   }
@@ -5635,7 +6084,7 @@ async function refresh(){
       // 第四批②：“安全”改标为 TLS 状态；none 只是 TLS 状态，协议本身仍可能加密
       //（SS2022 自带 2022-blake3 加密），避免误解为完全没加密。
       const tlsTxt=ib.security==='reality'?'Reality':ib.security==='tls'?'启用':'无';
-      const tlsNote=ib.security==='none'&&ib.type==='shadowsocks'?'（SS2022 自带 2022-blake3 加密，非明文）':'';
+      const tlsNote=ib.security==='none'&&ib.type==='shadowsocks'?((ib.method||'').indexOf('2022-blake3')===0?'（SS2022 自带 2022-blake3 加密，非明文）':'（SS 经典自带 aes-128-gcm 加密，非明文）'):(ib.security==='none'&&ib.type==='shadowtls'?'（ShadowTLS 外层加密，非明文）':'');
       // 节点管理：启用/停用、流量上限、备注、到期、单节点流量（meta 缺失时按默认处理）
       const meta=ib.meta||{};
       const enabled=meta.enabled!==false;
@@ -5671,7 +6120,7 @@ async function refresh(){
           </div>
           <div class="node-btns" style="display:flex;gap:8px;">
             <button class="b-sec" data-act="focus-add-user" data-tag="${esc(ib.tag)}">＋ 加用户</button>
-            <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}" data-note="${esc(meta.note||'')}" data-quota="${esc(meta.quota_bytes||'')}" data-expires="${esc(meta.expires||'')}">编辑节点</button>
+            <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-path="${esc(ib.ws_path||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}" data-note="${esc(meta.note||'')}" data-quota="${esc(meta.quota_bytes||'')}" data-expires="${esc(meta.expires||'')}">编辑节点</button>
             ${enabled?`<button class="b-sec" data-act="toggle-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-enabled="false">停用</button>`:`<button class="b-ok" data-act="toggle-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-enabled="true">启用</button>`}
             <button class="b-sec" style="color:var(--err);" data-act="del-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}">删除此协议节点</button>
           </div>
@@ -6021,12 +6470,15 @@ async function toggleRelay(tag,enabled){
 }
 let _editFile='';
 let _editOrig={note:'',quota_bytes:0,expires:''};
-function openEdit(file,tag,type,port,sni,up,down,note,quota,expires){
+function openEdit(file,tag,type,port,sni,up,down,note,quota,expires,path){
   _editFile=file;
   _editOrig={note:note||'',quota_bytes:Number(quota)||0,expires:expires||''};
   document.getElementById('editTitle').textContent='编辑节点 ['+tag+'] ('+type+')';
   document.getElementById('ePort').value=port&&port!=='-'?port:'';
   document.getElementById('eSni').value=sni||'';
+  document.getElementById('ePath').value=path||'';
+  // 第三批：WS 路径字段只在 VLESS-WS 节点显示（path 非空即 WS 节点）
+  document.getElementById('ePath').closest('.fld').style.display=path?'':'none';
   document.getElementById('eDown').value=down||'';
   document.getElementById('eUp').value=up||'';
   document.getElementById('ePwd').value='';
@@ -6052,11 +6504,13 @@ async function submitEdit(){
   const fields={};
   const port=document.getElementById('ePort').value.trim();
   const sni=document.getElementById('eSni').value.trim();
+  const path=document.getElementById('ePath').value.trim();
   const down=document.getElementById('eDown').value.trim();
   const up=document.getElementById('eUp').value.trim();
   const pwd=document.getElementById('ePwd').value.trim();
   if(port)fields.port=port;
   if(sni)fields.sni=sni;
+  if(path)fields.path=path;
   if(down)fields.down_mbps=down;
   if(up)fields.up_mbps=up;
   if(pwd)fields.password=pwd;
@@ -6309,7 +6763,7 @@ document.addEventListener('click', async e=>{
   else if(act==='add-relay')addRelay();
   else if(act==='del-relay')delRelay(el.dataset.tag);
   else if(act==='toggle-relay')toggleRelay(el.dataset.tag,el.dataset.enabled==='true');
-  else if(act==='open-edit')openEdit(el.dataset.file,el.dataset.tag,el.dataset.type,el.dataset.port,el.dataset.sni,el.dataset.up,el.dataset.down,el.dataset.note,el.dataset.quota,el.dataset.expires);
+  else if(act==='open-edit')openEdit(el.dataset.file,el.dataset.tag,el.dataset.type,el.dataset.port,el.dataset.sni,el.dataset.up,el.dataset.down,el.dataset.note,el.dataset.quota,el.dataset.expires,el.dataset.path);
   else if(act==='toggle-node')toggleNode(el.dataset.file,el.dataset.tag,el.dataset.enabled);
   else if(act==='traffic-range')setTrafficRange(el.dataset.range);
   else if(act==='traffic-clear')clearTraffic();
