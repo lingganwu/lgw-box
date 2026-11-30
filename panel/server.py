@@ -54,7 +54,7 @@ CERT_META_FILE = PANEL_DIR / "cert_meta.json"
 SESSION_TTL = 86400
 LOGIN_WINDOW = 900  # Poke 评审（T20261129-033 续）：登录锁定由 5 分钟延长到 15 分钟
 LOGIN_MAX_RETRY = 5
-USER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
+USER_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")  # 第四批④：与改管理员用户名处统一，允许连字符和点，上限 64 位
 
 _login_fails = {}
 _pbk_cache = {}
@@ -264,7 +264,8 @@ def inspect_cert_info() -> dict:
         except Exception:
             pass
     if not CERT_FILE.is_file():
-        return {"source": src, "subject": "-", "expires": "-", "days_left": None}
+        return {"source": src, "subject": "-", "expires": "-", "days_left": None,
+                "is_self_signed": _panel_cert_is_self_signed()}
     try:
         out = subprocess.check_output(
             ["openssl", "x509", "-in", str(CERT_FILE), "-noout", "-subject", "-enddate"],
@@ -284,9 +285,11 @@ def inspect_cert_info() -> dict:
             days_left = (exp_dt - datetime.now(timezone.utc)).days
         except Exception:
             pass
-        return {"source": src, "subject": subj, "expires": exp, "days_left": days_left}
+        return {"source": src, "subject": subj, "expires": exp, "days_left": days_left,
+                "is_self_signed": _panel_cert_is_self_signed()}
     except Exception:
-        return {"source": src, "subject": "未知", "expires": "未知", "days_left": None}
+        return {"source": src, "subject": "未知", "expires": "未知", "days_left": None,
+                "is_self_signed": _panel_cert_is_self_signed()}
 
 
 def _cert_domains(cert_path: str) -> list:
@@ -545,6 +548,49 @@ def load_auth() -> dict:
     return json.loads(AUTH_FILE.read_text(encoding="utf-8"))
 
 
+def get_panel_base_path() -> str:
+    """面板自定义访问路径（第四批⑦）：auth.json 的 base_path，未配置返回 ""。"""
+    try:
+        return (load_auth().get("base_path") or "").strip()
+    except Exception:
+        return ""
+
+
+def _valid_base_path(v: str):
+    """校验并规范化自定义访问路径："" 表示未配置；否则须以 / 开头、无尾斜杠、
+    每段仅限字母/数字/点/下划线/连字符，且不能是 /api 或 /sub（会与 API 路由冲突）。"""
+    v = (v or "").strip().rstrip("/")
+    if not v:
+        return ""
+    if not v.startswith("/") or "//" in v or ".." in v or len(v) > 64:
+        return None
+    if not re.fullmatch(r"/[A-Za-z0-9._\-]+(/[A-Za-z0-9._\-]+)*", v):
+        return None
+    if v in ("/api", "/sub") or v.startswith("/api/") or v.startswith("/sub/"):
+        return None
+    return v
+
+
+def set_panel_base_path(value: str) -> tuple[bool, str]:
+    """改面板访问路径（第四批⑦）：只写 auth.json 的 base_path，不动账号密码与端口；
+    改完需 Caddy 同步改路径（面板不改 Caddy 配置），否则域名入口仍走旧路径。"""
+    norm = _valid_base_path(value)
+    if norm is None:
+        return False, "访问路径无效：须以 / 开头、每段仅限字母/数字/点/下划线/连字符，且不能是 /api 或 /sub"
+    try:
+        auth = load_auth()
+    except Exception as exc:
+        return False, f"读取鉴权配置失败：{exc}"
+    auth["base_path"] = norm
+    try:
+        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+        os.chmod(AUTH_FILE, 0o600)
+    except Exception as exc:
+        return False, f"写入鉴权配置失败：{exc}"
+    return True, ("已清除自定义访问路径，面板跟随当前访问地址"
+                  if not norm else f"面板访问路径已改为 {norm}，请同步改 Caddy 配置里的 location 路径并 reload，再用新路径访问")
+
+
 def set_panel_mode(use_https: bool) -> tuple[bool, str]:
     """切换面板 HTTP/HTTPS 模式并重启面板服务生效。"""
     try:
@@ -614,13 +660,16 @@ def change_admin_password(old_password: str, new_password: str, new_username: st
     if not hmac.compare_digest(pbkdf2_hash(old_password or "", auth["salt"]), auth["password_hash"]):
         return False, "旧密码不正确"
     new_password = (new_password or "").strip()
-    if len(new_password) < 8:
-        return False, "新密码至少 8 位"
+    # 第四批①[高·安全]：strip 后先判非空（输两个空格也不能改成空密码）；
+    # 长度只建议、不强制（总监已确认生产上 8 位强制要求没了，改为“建议 12 位以上”），
+    # 短密码只由 _password_weak 给弱密码提醒，不拒绝。
+    if not new_password:
+        return False, "新密码不能为空"
     _new_user = None
     if new_username is not None:
         _new_user = new_username.strip()
-        if _new_user and not re.fullmatch(r"[A-Za-z0-9_.\-]{1,64}", _new_user):
-            return False, "用户名仅限字母/数字/下划线/点/连字符，1-64 位"
+        if _new_user and not USER_NAME_RE.match(_new_user):
+            return False, "用户名仅限 1~64 位英文字母、数字、下划线、点或连字符（如 phone、pad_1、phone-1）"
     auth["salt"] = secrets.token_hex(16)
     auth["password_hash"] = pbkdf2_hash(new_password, auth["salt"])
     auth["secret_key"] = secrets.token_hex(32)
@@ -1667,6 +1716,21 @@ def _client_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
     return None
 
 
+def _inbound_users(fname: str, ib: dict) -> list:
+    """取某入站的用户列表（原始分片用户 dict）。
+    第四批②：SS2022 旧分片（单 password、无 users[]）的显示兼容——用顶层 password
+    合成一条 default 用户（名字沿用分片的协议后缀约定，如 default-Shadowsocks_2022），
+    让节点表/总览/订阅都能显示；不改分片格式。已有 users[] 时原样返回。"""
+    users = ib.get("users") or []
+    if users:
+        return list(users)
+    pwd = ib.get("password")
+    if isinstance(pwd, str) and pwd:
+        _, suffix, _ = PROTO_SUFFIX_MAP.get(fname, (ib.get("type", ""), ib.get("type", ""), False))
+        return [{"name": f"default-{suffix}", "password": pwd}]
+    return []
+
+
 def _collect_nodes() -> list:
     """返回 [(inbound, user), ...]，跳过 socks/direct/mixed/tun 类入站。"""
     nodes = []
@@ -1679,7 +1743,7 @@ def _collect_nodes() -> list:
             for ib in doc.get("inbounds", []):
                 if ib.get("type") in ("socks", "direct", "mixed", "tun"):
                     continue
-                for u in ib.get("users", []):
+                for u in _inbound_users(jf.name, ib):
                     nodes.append((ib, u))
     return nodes
 
@@ -2764,7 +2828,8 @@ def collect_dashboard(pub: str = "") -> dict:
                 tls = ib.get("tls", {})
                 sec = "reality" if tls.get("reality", {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
                 users = []
-                for u in ib.get("users", []):
+                # 第四批②：SS2022 旧分片单 password、无 users[] 时合成一条 default 用户显示
+                for u in _inbound_users(jf.name, ib):
                     uname = u.get("name") or u.get("username") or "default"
                     users.append({
                         "name": uname,
@@ -2843,6 +2908,18 @@ def make_user_obj(fname: str, proto: str, prefix: str, cred: str, existing: list
     return {"name": full, "uuid": cred}
 
 
+def _name_matches(stored: str, typed: str) -> bool:
+    """用户名匹配（第四批④）：typed 是用户在表单里输入的用户名。
+    旧规则只认首段（stored 按首个 '-' 切分的前缀），带连字符的用户名（如 phone-1，
+    存为 phone-1-Trojan_TLS）就匹配不上。改为：stored 等于 typed，或 stored 以
+    typed + '-' 开头（连字符边界，防止 phone-1 误匹配 phone-10）。旧前缀匹配是
+    其子集（stored = typed + '-' + 后缀时同样成立），行为只放宽、不收紧。"""
+    if not typed:
+        return False
+    s = stored or ""
+    return s == typed or s.startswith(typed + "-")
+
+
 def _resolve_user_scope(payload: dict) -> tuple[list, str]:
     """F9：scope 为 all（默认）或某个分片文件名/入站标签，返回对应的分片文件列表与 scope 原值。"""
     scope = (payload.get("scope") or "all").strip()
@@ -2873,7 +2950,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
         if action == "add":
             name = (payload.get("name") or "").strip()
             if not USER_NAME_RE.match(name):
-                return False, "用户名仅限 1~32 位英文字母、数字或下划线（如 phone、pad_1）"
+                return False, "用户名仅限 1~64 位英文字母、数字、下划线、点或连字符（如 phone、pad_1、phone-1）"
             cred = (payload.get("uuid") or "").strip() or uuid_v4()
 
             # 重名整体拒绝（#33）：旧逻辑跳过冲突节点、给其他节点写新凭据，同一用户名会各协议不同凭据，
@@ -2882,7 +2959,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
             for f in files:
                 doc = json.loads(backups[f].decode("utf-8"))
                 users = doc["inbounds"][0].get("users", [])
-                if any((u.get("name") or "").split("-", 1)[0] == name for u in users):
+                if any(_name_matches(u.get("name") or "", name) for u in users):
                     conflicted.append(f.name)
             if conflicted:
                 return False, f"用户 '{name}' 已存在于节点 [{', '.join(conflicted)}]，请换个用户名或先删除旧用户"
@@ -2906,7 +2983,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 users = ib.get("users", [])
                 filtered = [
                     u for u in users
-                    if not ((pfx and (u.get("name") or "").split("-", 1)[0] == pfx) or (cred and (u.get("uuid") == cred or u.get("password") == cred)))
+                    if not ((pfx and _name_matches(u.get("name") or "", pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)))
                 ]
                 # 只有真正会把该节点删空时才拒绝；要删的用户不在此节点时不拦
                 if users and len(filtered) == 0:
@@ -2932,7 +3009,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 users = ib.get("users", [])
                 hit = False
                 for u in users:
-                    if (pfx and (u.get("name") or "").split("-", 1)[0] == pfx) or (cred and (u.get("uuid") == cred or u.get("password") == cred)):
+                    if (pfx and _name_matches(u.get("name") or "", pfx)) or (cred and (u.get("uuid") == cred or u.get("password") == cred)):
                         proto = ib.get("type", "")
                         if proto == "vless":
                             u["uuid"] = uuid_v4()
@@ -2943,6 +3020,22 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                         else:
                             u["password"] = uuid_v4()
                             new_creds.append(u["password"])
+                        hit = True
+                if not hit:
+                    # 第四批②：SS2022 旧分片（单 password、无 users[]）——轮换显示上合成的
+                    # default 用户时，实际换的是顶层 password；只有 users[] 为空且目标
+                    # 对得上合成用户（按 _name_matches 比对，如 default 或全名）时才换，
+                    # scope 已由 files 限定，不会换到别的协议。
+                    _top_pwd = ib.get("password")
+                    _, _sfx, _ = PROTO_SUFFIX_MAP.get(
+                        f.name, (ib.get("type", ""), ib.get("type", ""), False))
+                    if (not users and isinstance(_top_pwd, str) and _top_pwd
+                            and ((pfx and _name_matches(f"default-{_sfx}", pfx))
+                                 or (cred and cred == _top_pwd))):
+                        _proto = ib.get("type", "")
+                        _new = _new_ss2022_key() if _proto == "shadowsocks" else uuid_v4()
+                        ib["password"] = _new
+                        new_creds.append(_new)
                         hit = True
                 if hit:
                     rotated.append(ib.get("tag", f.name))
@@ -2993,6 +3086,12 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 .wrap{max-width:1160px;margin:0 auto;}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px 20px;margin-bottom:18px;}
 .flex{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
+/* 第四批⑤：节点卡片头在桌面宽度下按钮组不换行（标题区可收缩、文字内部换行）；
+   窄屏（≤820px）恢复换行，按钮组落到标题下方，避免横向溢出。 */
+.node-head{flex-wrap:nowrap;}
+.node-head>div:first-child{min-width:0;}
+.node-head .node-btns{flex:none;flex-wrap:nowrap;}
+@media (max-width:820px){.node-head{flex-wrap:wrap;}}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;}
 .guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;margin-top:14px;}
 .guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;}
@@ -3136,17 +3235,17 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 <strong style="font-size:15px;">快速新增节点</strong>
 <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">不用展开指南，直接填端口点一键部署；协议怎么选、要不要绑域名，见下方指南。</div>
 <div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;">
-<div style="display:flex;gap:8px;align-items:flex-end;">
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
 <label class="fld"><span class="fld-t">Reality 端口（留空随机）</span><input id="rPort" placeholder="端口(留空随机)" style="width:125px;"></label>
 <label class="fld" style="width:200px;"><span class="fld-t">伪装域名 SNI</span><input id="rSni" value="addons.mozilla.org" placeholder="伪装域名 SNI"></label>
 <button class="b-pri" data-act="quick-create" data-proto="reality">一键部署 Reality</button>
 </div>
-<div style="display:flex;gap:8px;align-items:flex-end;">
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
 <label class="fld"><span class="fld-t">HY2 UDP 端口（留空随机）</span><input id="hPort" placeholder="UDP端口(随机)" style="width:125px;"></label>
 <label class="fld"><span class="fld-t">下行 Mbps</span><input id="hDown" value="300" placeholder="下行Mbps" style="width:95px;"></label>
 <button class="b-pri" data-act="quick-create" data-proto="hysteria2">一键部署 HY2</button>
 </div>
-<div style="display:flex;gap:8px;align-items:flex-end;">
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
 <label class="fld"><span class="fld-t">SS2022 端口（40000-49999 随机）</span><input id="sPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
 <button class="b-pri" data-act="quick-create" data-proto="shadowsocks">一键部署 SS2022</button>
 </div>
@@ -3156,7 +3255,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 <div class="guide-grid">
 <div class="guide-box">
 <h3>1. 主力首选：VLESS + Reality + Vision <span class="tag tag-ok">强烈推荐 · 免域名</span></h3>
-<p><strong>推荐原因：</strong>借用 Mozilla/微软/苹果等大厂网站完成真实 TLS 握手，在常见检测下抗封锁与隐蔽性较好，<strong>无需买域名、无需签发证书、密钥长期有效</strong>（不像域名证书要 90 天续签一次）；但 SNI 目标站策略变化或被针对性封锁时仍可能失效，没有“永不过期”的保证。握手延迟极低，适合一切线路做日常主力。</p>
+<p><strong>推荐原因：</strong>借用 Mozilla/微软/苹果等大厂网站完成真实 TLS 握手，在常见检测下抗封锁与隐蔽性较好，<strong>无需买域名、无需签发证书、密钥长期有效</strong>（不像域名证书要 90 天续签一次）；但 SNI 目标站策略变化或被针对性封锁时仍可能失效，没有“永不过期”的保证。握手延迟极低，多数线路下可做日常主力（实际效果仍取决于线路质量与目标站策略）。</p>
 </div>
 <div class="guide-box">
 <h3>2. 跨洋速度档：Hysteria2 <span class="tag tag-warn">高延迟提速 · 免域名可用</span></h3>
@@ -3205,11 +3304,12 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div style="margin-top:12px;font-size:13px;color:var(--sub);background:#0f172a;padding:10px 14px;border-radius:8px;border:1px solid var(--border);">
         当前生效证书：<strong style="color:var(--text);" id="cSource">-</strong> | 主体：<code id="cSubj">-</code> | 到期：<code id="cExp">-</code>
       </div>
+      <div id="certKind" style="margin-top:8px;font-size:12px;color:var(--sub);line-height:1.7;"></div>
       <div id="certWarn" class="hidden" style="margin-top:10px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;"></div>
       <div style="margin-top:12px;font-size:13px;">
         <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
           <input type="checkbox" id="applyNodesChk" style="width:auto;margin-top:3px;">
-          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置；Reality 节点不参与，其 server_name 是握手目标站）<br><span style="color:var(--sub);font-size:12px;">不勾选时换证书仅对网页面板生效，节点配置完全不动。</span></span>
+          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置；Reality 节点不参与，其 server_name 是握手目标站；无 TLS 的协议（如 Shadowsocks-2022）也不参与，其传输不走 TLS，换证书没有意义）<br><span style="color:var(--sub);font-size:12px;">不勾选时换证书仅对网页面板生效，节点配置完全不动。</span></span>
         </label>
         <div id="certNodeList" style="display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 0 26px;"></div>
       </div>
@@ -3220,7 +3320,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
           <div style="display:flex;flex-direction:column;gap:8px;">
             <label class="fld"><span class="fld-t">证书公钥路径（服务器已有文件）</span><input id="certPathIn" placeholder="证书公钥路径，如 /etc/lgw-box/tls/sub.example.com.crt"></label>
             <label class="fld"><span class="fld-t">证书私钥路径（服务器已有文件）</span><input id="keyPathIn" placeholder="证书私钥路径，如 /etc/lgw-box/tls/sub.example.com.key"></label>
-            <div style="display:flex;gap:8px;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
               <button class="b-pri" data-act="apply-cert-path">校验并应用路径证书</button>
               <button class="b-sec" data-act="reset-self-cert">恢复默认自签证书</button>
             </div>
@@ -3261,6 +3361,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       </div>
     </div>
     <div id="scopeHint" style="font-size:12px;color:var(--sub);margin-top:8px;">将添加到：全部协议</div>
+    <div style="font-size:12px;color:var(--sub);margin-top:4px;">分协议轮换指引：先更新客户端到最新订阅，再按协议逐个轮换；轮换后旧凭据立即失效，对应协议的客户端要重新导入新链接。不要多个协议同时轮换，以免分不清哪个客户端还没更新。</div>
   </div>
   <div class="card">
     <strong style="font-size:15px;">现有账户总览</strong>
@@ -3314,10 +3415,18 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div id="sub-settings-panel">
   <div class="card">
     <strong style="font-size:15px;">面板端口</strong>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。若面板经 Caddy 反代域名访问，改端口后还需同步改 Caddy 配置里的反代目标端口并 reload，否则域名入口会断掉。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">新端口</span><input id="setPortIn" placeholder="新端口，如 2012" style="width:160px;"></label>
       <button class="b-pri" data-act="set-port">保存并重启面板</button>
+    </div>
+  </div>
+  <div class="card">
+    <strong style="font-size:15px;">面板访问路径（自定义子路径）</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前路径：<code id="setBasePathCur">-</code>；留空 = 跟随当前访问地址（默认，不破坏现有部署）。改完后反代（Caddy）也要同步改路径：Caddy 里 location 路径改成新路径并指向面板端口，再 reload，否则域名入口仍走旧路径。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+      <label class="fld"><span class="fld-t">访问路径（留空清除，如 /mypanel）</span><input id="setBasePathIn" placeholder="访问路径，如 /mypanel" style="width:220px;"></label>
+      <button class="b-pri" data-act="set-base-path">保存访问路径</button>
     </div>
   </div>
   <div class="card">
@@ -3346,10 +3455,10 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div id="sub-settings-account" class="hidden">
   <div class="card">
     <strong style="font-size:15px;">修改密码（用户名可一起改）</strong>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前用户名：<code id="setUserCur">-</code>；改完立即生效，旧密码与旧会话立即失效，请用新密码重新登录。新密码至少 8 位，建议 12 位以上混合字符。</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前用户名：<code id="setUserCur">-</code>；改完立即生效，旧密码与旧会话立即失效，请用新密码重新登录。新密码建议 12 位以上混合字符。</div>
     <div style="display:flex;flex-direction:column;gap:8px;max-width:420px;">
       <label class="fld"><span class="fld-t">旧密码</span><input id="pwOld" type="password" placeholder="旧密码" autocomplete="current-password"></label>
-      <label class="fld"><span class="fld-t">新密码（至少 8 位）</span><input id="pwNew" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password"></label>
+      <label class="fld"><span class="fld-t">新密码（建议 12 位以上）</span><input id="pwNew" type="password" placeholder="新密码（建议 12 位以上）" autocomplete="new-password"></label>
       <label class="fld"><span class="fld-t">再输一次新密码</span><input id="pwNew2" type="password" placeholder="再输一次新密码" autocomplete="new-password"></label>
       <label class="fld"><span class="fld-t">新用户名（可选，留空不改）</span><input id="pwUser" placeholder="新用户名（可选，留空不改）" autocomplete="off"></label>
       <div><button class="b-pri" data-act="change-password">确认修改密码</button></div>
@@ -3366,7 +3475,10 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 let allUris=[];
 // 反代子路径加固（T20261129-033 续 / Poke 评审 §1）：面板可能挂在子路径（如 /lgw-panel/）下，
 // API 须走与页面同基路径的前缀；直接访问（/ 或 /index.html）时 BASE_PATH 为空，行为不变。
-const BASE_PATH=(()=>{let p=location.pathname;if(p.endsWith('/index.html'))p=p.slice(0,-'/index.html'.length);if(p.endsWith('/'))p=p.slice(0,-1);return p;})();
+// 第四批⑦：自定义访问路径（设置页可改，存在 auth.json，服务端注入页面）；配置了就优先用它，
+// 未配置（空串）时保持现有自动推导，不破坏现有部署。
+const CONFIGURED_BASE_PATH=/*__LGW_BASE_PATH__*/"";
+const BASE_PATH=(()=>{if(CONFIGURED_BASE_PATH)return CONFIGURED_BASE_PATH;let p=location.pathname;if(p.endsWith('/index.html'))p=p.slice(0,-'/index.html'.length);if(p.endsWith('/'))p=p.slice(0,-1);return p;})();
 function msg(t){const el=document.getElementById('toast');el.textContent=t;el.classList.remove('hidden');clearTimeout(window._tm);window._tm=setTimeout(()=>el.classList.add('hidden'),3600);}
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 async function req(url,opt={}){
@@ -3484,6 +3596,10 @@ async function refresh(){
       document.getElementById('cSource').textContent=d.cert.source;
       document.getElementById('cSubj').textContent=d.cert.subject;
       document.getElementById('cExp').textContent=d.cert.expires;
+      // 第四批①：写清当前是自签证书还是域名证书、各自含义（自签：浏览器提示不受信任；
+      // 域名证书：受信任，显示绿锁）。certKind 是新增说明行，不动原有的“热加载生效”文案。
+      const ck=document.getElementById('certKind');
+      if(ck){ck.textContent=d.cert.is_self_signed?'当前是内置自签名证书：浏览器会提示证书不受信任（点「高级 → 继续前往」即可），仅本机/局域网访问可用；对外提供节点服务请上传受信任的域名证书。':'当前是受信任的域名证书：浏览器显示绿锁；请留意到期时间，及时续期，过期后节点握手会失败。';}
       // 证书剩余少于 15 天红色横幅（#43）
       const cw=document.getElementById('certWarn');
       if(d.cert.days_left!==null&&d.cert.days_left!==undefined&&d.cert.days_left<15){
@@ -3493,8 +3609,10 @@ async function refresh(){
     }
     // 证书“同时应用到以下节点”勾选列表（#42）
     // CUE §7：证书替换不给 Reality 节点渲染勾选框（后端本来就跳过 Reality，前端也不再显示，避免误勾）
-    const _certIbs=(d.inbounds||[]).filter(ib=>ib.security!=='reality');
-    document.getElementById('certNodeList').innerHTML=_certIbs.map(ib=>`<label style="display:flex;gap:5px;align-items:center;cursor:pointer;"><input type="checkbox" class="certNodeCb" value="${esc(ib.file)}" style="width:auto;">${esc(ib.tag)} (${esc(ib.type)})</label>`).join('')||'<span style="color:var(--sub);">'+((d.inbounds||[]).length?'仅有 Reality 节点，不参与证书替换（其 server_name 是握手目标站）':'暂无节点')+'</span>';
+    // 第四批①：无 TLS 的协议（security 为 none，如 Shadowsocks-2022）也不列出来——
+    // 后端 _apply_cert_to_nodes 本来就跳过 tls 未启用的入站，前端不再显示，避免误勾。
+    const _certIbs=(d.inbounds||[]).filter(ib=>ib.security!=='reality'&&ib.security!=='none');
+    document.getElementById('certNodeList').innerHTML=_certIbs.map(ib=>`<label style="display:flex;gap:5px;align-items:center;cursor:pointer;"><input type="checkbox" class="certNodeCb" value="${esc(ib.file)}" style="width:auto;">${esc(ib.tag)} (${esc(ib.type)})</label>`).join('')||'<span style="color:var(--sub);">'+((d.inbounds||[]).length?'没有可用 TLS 的节点可应用证书（Reality 节点不参与，Shadowsocks-2022 等无 TLS 的协议也不参与）':'暂无节点')+'</span>';
     if(d.inbounds&&d.inbounds.length){document.getElementById('guideDetails').open=false;}
     // F9：用户管理协议下拉（全部协议 + 各入站标签）
     const scopeSel=document.getElementById('gScope');
@@ -3546,7 +3664,11 @@ async function refresh(){
       ib.users.forEach(u=>{if(u.uri)allUris.push(u.uri);});
       const speedTxt=(ib.up_mbps||ib.down_mbps)?` | 速率档: ↑${ib.up_mbps}M / ↓${ib.down_mbps}M`:'';
       const fwProto=(ib.type==='hysteria2'||ib.type==='tuic')?'UDP':'TCP';
-      const rows=ib.users.map(u=>`
+      // 第四批②：“安全”改标为 TLS 状态；none 只是 TLS 状态，协议本身仍可能加密
+      //（SS2022 自带 2022-blake3 加密），避免误解为完全没加密。
+      const tlsTxt=ib.security==='reality'?'Reality':ib.security==='tls'?'启用':'无';
+      const tlsNote=ib.security==='none'&&ib.type==='shadowsocks'?'（SS2022 自带 2022-blake3 加密，非明文）':'';
+      const rows=ib.users.length?ib.users.map(u=>`
         <tr>
           <td><strong>${esc(u.name)}</strong></td>
           <td><code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code>
@@ -3555,17 +3677,17 @@ async function refresh(){
             ${u.uri?`<button class="b-sec" data-act="copy-uri" data-uri="${esc(u.uri)}">复制节点链接</button>`:'-'}
             <button class="b-del" style="margin-left:6px;" data-act="del-user" data-prefix="${esc(u.prefix)}" data-cred="${esc(u.credential)}">删除用户</button>
           </td>
-        </tr>`).join('');
+        </tr>`).join(''):'<tr><td colspan="3" style="color:var(--sub);">暂无用户——点右上方「＋ 加用户」新增，或从用户管理页同步添加。</td></tr>';
       const el=document.createElement('div');
       el.className='card';
       el.innerHTML=`
-        <div class="flex">
+        <div class="flex node-head">
           <div>
             <span class="tag tag-proto">${esc(ib.type)}</span>
             <strong style="margin-left:8px;font-size:16px;">${esc(ib.tag)}</strong>
-            <span style="color:var(--sub);font-size:12px;margin-left:10px;">云安全组需放行: <strong>${fwProto} ${ib.port}</strong> | 安全: ${esc(ib.security)} ${ib.sni?'('+esc(ib.sni)+')':''}${speedTxt}</span>
+            <span style="color:var(--sub);font-size:12px;margin-left:10px;">云安全组需放行: <strong>${fwProto} ${ib.port}</strong> | TLS: ${tlsTxt}${tlsNote} ${ib.sni?'('+esc(ib.sni)+')':''}${speedTxt}</span>
           </div>
-          <div style="display:flex;gap:8px;">
+          <div class="node-btns" style="display:flex;gap:8px;">
             <button class="b-sec" data-act="focus-add-user" data-tag="${esc(ib.tag)}">＋ 加用户</button>
             <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}">编辑节点</button>
             <button class="b-sec" style="color:var(--err);" data-act="del-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}">删除此协议节点</button>
@@ -3584,7 +3706,9 @@ async function refresh(){
     document.getElementById('loadingBox').classList.add('hidden');
     document.getElementById('mainBox').classList.add('hidden');
     document.getElementById('loginBox').classList.remove('hidden');
-    msg('面板加载失败，请刷新重试（'+(e.message||'网络异常')+'）');
+    // 第四批③：401 是未登录的预期响应，只显示登录框、不弹 toast；
+    // 只有网络错误/500/非 JSON 等真正加载失败时才提示。
+    if(e.message!=='401'){msg('面板加载失败，请刷新重试（'+(e.message||'网络异常')+'）');}
   }
 }
 async function addGlobalUser(){
@@ -3600,7 +3724,7 @@ async function rotateUser(){
   const name=document.getElementById('gName').value.trim();
   const scope=document.getElementById('gScope').value;
   if(!name)return msg('请先填写要轮换密钥的用户名（如 phone）');
-  if(!confirm('确定为用户 ['+name+'] 在'+(scope==='all'?'全部协议':scope)+'轮换密钥吗？影响：旧链接立即失效，该用户在所选范围内的节点上会断线。恢复：轮换后在节点列表或订阅页复制该用户的新链接重新导入；旧密钥无法找回。'))return;
+  if(!confirm('确定为用户 ['+name+'] 在'+(scope==='all'?'全部协议':scope)+'轮换密钥吗？影响：旧链接立即失效，该用户在所选范围内的节点上会断线。恢复：轮换前请先确认客户端已更新到最新订阅；轮换后在节点列表或订阅页复制该用户的新链接重新导入；旧密钥无法找回。'))return;
   const r=await req('/api/users/rotate',{method:'POST',body:JSON.stringify({prefix:name,scope})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3741,8 +3865,9 @@ function openEdit(file,tag,type,port,sni,up,down){
   document.getElementById('eDown').value=down||'';
   document.getElementById('eUp').value=up||'';
   document.getElementById('ePwd').value='';
-  document.getElementById('eDown').style.display=type==='hysteria2'?'':'none';
-  document.getElementById('eUp').style.display=type==='hysteria2'?'':'none';
+  // 第四批⑤：HY2 带宽字段连 label 一起藏（只藏 input 会残留两行空标签）
+  document.getElementById('eDown').closest('.fld').style.display=type==='hysteria2'?'':'none';
+  document.getElementById('eUp').closest('.fld').style.display=type==='hysteria2'?'':'none';
   showPage('nodes');showSub('nodes-list');
   document.getElementById('editBox').classList.remove('hidden');
   document.getElementById('editBox').scrollIntoView({behavior:'smooth',block:'center'});
@@ -3775,8 +3900,8 @@ async function togglePanelMode(){
   const cur = window._panelUseHttps !== false;
   const target = !cur;
   const warn = target
-    ? '确定要把面板切换为 HTTPS 加密模式吗？切换后面板将重启，地址会变成 https://服务器IP:'+(window._panelPort||2012)+'/，请用新地址重新打开（浏览器仍显示旧地址时请手动改）。恢复：切完如打不开，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切回 HTTP。'
-    : '确定要把面板切换为 HTTP 明文模式吗？切换后：① 面板只监听 127.0.0.1，公网无法直接访问（需 SSH 隧道）；② 登录密码明文传输，公网务必切回 HTTPS；③ 建议用安全组白名单限制来源 IP。面板将重启。恢复：万一切完面板打不开了，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切换回 HTTPS；或直接执行 python3 /etc/lgw-box/panel/server.py --port '+(window._panelPort||2012)+' --https --init-only 再 systemctl restart lgw-box-panel。';
+    ? '确定要把面板切换为 HTTPS 加密模式吗？影响：面板将重启，地址会变成 https://服务器IP:'+(window._panelPort||2012)+'/，请用新地址重新打开（浏览器仍显示旧地址时请手动改）。恢复：切完如打不开，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切回 HTTP。'
+    : '确定要把面板切换为 HTTP 明文模式吗？影响：面板将重启；切换后 ① 面板只监听 127.0.0.1，公网无法直接访问（需 SSH 隧道）；② 登录密码明文传输，公网务必切回 HTTPS；③ 建议用安全组白名单限制来源 IP。恢复：万一切完面板打不开了，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切换回 HTTPS；或直接执行 python3 /etc/lgw-box/panel/server.py --port '+(window._panelPort||2012)+' --https --init-only 再 systemctl restart lgw-box-panel。';
   if(!confirm(warn)) return;
   const r=await req('/api/mode/set',{method:'POST',body:JSON.stringify({use_https:target})});
   msg(r.message||r.error);
@@ -3814,12 +3939,26 @@ async function loadSettings(){
     document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
     document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
     document.getElementById('setUserCur').textContent=d.username||'admin';
+    // 第四批⑦：自定义访问路径回显（未配置显示跟随当前访问地址）
+    document.getElementById('setBasePathCur').textContent=d.base_path||'（未配置，跟随当前访问地址）';
+    document.getElementById('setBasePathIn').value=d.base_path||'';
   }catch(e){}
+}
+async function setBasePath(){
+  const v=document.getElementById('setBasePathIn').value.trim();
+  const show=v||'（清除，跟随当前访问地址）';
+  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。注意：若经 Caddy 反代域名访问，改完必须同步改 Caddy 配置里的 location 路径并 reload，否则域名入口仍走旧路径。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
+  const r=await req('/api/settings/base_path',{method:'POST',body:JSON.stringify({base_path:v})});
+  msg(r.message||r.error);
+  if(r.ok){
+    const np=r.base_path||'';
+    setTimeout(()=>{location.href=location.origin+np+'/';},1500);
+  }
 }
 async function setPort(){
   const v=document.getElementById('setPortIn').value.trim();
   if(!v)return msg('请先填写新端口');
-  if(!confirm('确定把面板端口改为 '+v+' 吗？影响：面板将重启，旧端口立即失效，浏览器会自动跳到新端口；节点端口不受影响。恢复：万一新端口打不开（被占用或安全组未放行），SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 2 自定义端口部署面板，填回原端口；或直接改 /etc/lgw-box/panel/auth.json 里的 port 再执行 systemctl restart lgw-box-panel。'))return;
+  if(!confirm('确定把面板端口改为 '+v+' 吗？影响：面板将重启，旧端口立即失效，浏览器会自动跳到新端口；节点端口不受影响。注意：若面板经 Caddy 反代域名访问（如 pay.lgwu.de/lgw-panel/），改端口后必须同步改 Caddy 配置里的反代目标端口并 reload，否则域名入口会断掉（直连 IP:新端口仍可用）。恢复：万一新端口打不开（被占用或安全组未放行），SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 2 自定义端口部署面板，填回原端口；或直接改 /etc/lgw-box/panel/auth.json 里的 port 再执行 systemctl restart lgw-box-panel。'))return;
   const r=await req('/api/settings/port',{method:'POST',body:JSON.stringify({port:v})});
   msg(r.message||r.error);
   if(r.ok&&r.port){
@@ -3834,8 +3973,9 @@ async function setBbr(enabled){
 }
 async function changePassword(){
   const oldPw=document.getElementById('pwOld').value;
-  const newPw=document.getElementById('pwNew').value;
-  const newPw2=document.getElementById('pwNew2').value;
+  // 第四批①：新密码先 trim 再判空，输两个空格直接提示不提交（与后端 strip 后判非空一致）
+  const newPw=document.getElementById('pwNew').value.trim();
+  const newPw2=document.getElementById('pwNew2').value.trim();
   const newUser=document.getElementById('pwUser').value.trim();
   if(!oldPw||!newPw||!newPw2)return msg('请完整填写旧密码与两次新密码');
   if(newPw!==newPw2)return msg('两次新密码不一致');
@@ -3937,6 +4077,7 @@ document.addEventListener('click', async e=>{
   else if(act==='goto-page'){showPage(el.dataset.page);if(el.dataset.sub)showSub(el.dataset.sub);}
   else if(act==='change-password')changePassword();
   else if(act==='set-port')setPort();
+  else if(act==='set-base-path')setBasePath();
   else if(act==='set-bbr')setBbr(el.dataset.enabled==='true');
 });
 // 左侧一级菜单 / 页面内二级切换（T20261129-033 P1；带 data-act 的快捷按钮走上方委托，不重复触发）
@@ -4017,6 +4158,14 @@ class Handler(BaseHTTPRequestHandler):
         # 不能当成页面根路径；只有不含 /api/、/sub/ 的路径才按页面根路径折叠。
         parts = urllib.parse.urlsplit(self.path)
         p = parts.path
+        # 第四批⑦：自定义访问路径——先剥配置的 base_path 前缀（如 /mypanel），再走通用 marker 逻辑；
+        # 未配置时 _bp 为空串，行为与原来一致。
+        try:
+            _bp = get_panel_base_path()
+        except Exception:
+            _bp = ""
+        if _bp and (p == _bp or p.startswith(_bp + "/")):
+            p = p[len(_bp):] or "/"
         for marker in ("/api/", "/sub/"):
             i = p.find(marker)
             if i >= 0:
@@ -4031,7 +4180,9 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._norm_path()
         if self.path == "/" or self.path.startswith("/index.html"):
-            raw = HTML_PAGE.encode("utf-8")
+            # 第四批⑦：把配置的访问路径注入页面，BASE_PATH 优先用它；未配置时为空串，自动推导不变。
+            page = HTML_PAGE.replace('/*__LGW_BASE_PATH__*/""', json.dumps(get_panel_base_path(), ensure_ascii=False))
+            raw = page.encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(raw)))
@@ -4174,8 +4325,15 @@ class Handler(BaseHTTPRequestHandler):
                 _uname = "admin"
             return self.reply_json(200, {"ok": True, "port": mode["port"], "use_https": mode["use_https"],
                                          "bbr_enabled": bbr["enabled"], "bbr_current": bbr["current"],
-                                         "username": _uname,
+                                         "username": _uname, "base_path": get_panel_base_path(),
                                          "sub_token_prefix": get_or_create_sub_token()[:8]})
+
+        if self.path == "/api/settings/base_path":
+            b = self.body_json()
+            ok, msg = set_panel_base_path(b.get("base_path", ""))
+            audit_log("settings-base-path", f"改访问路径 ok={ok}: {msg[:80]}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg,
+                                                        "base_path": get_panel_base_path()})
 
         if self.path == "/api/settings/port":
             b = self.body_json()
