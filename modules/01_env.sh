@@ -393,13 +393,35 @@ issue_acme_domain_cert() {
     # #61: 续期钩子——证书内联进 config.json，续期后必须重建配置并重启 sing-box 否则旧证书继续生效
     # L5：钩子里的路径改走 ${VA_DIR} 派生（安装目录变了钩子也跟着走）；VA_DIR 一行安装时写死，
     # 其余三行运行时从 VA_DIR 派生，不再写死 /etc/lgw-box
+    # P1-4：钩子加面板证书同步（v2，与 panel/server.py _ensure_reload_cert_hook 同款逻辑）——
+    # 面板当前证书来自外部域名证书文件时，续期后同步新证书到面板并重启面板，否则面板一直用旧证书。
     {
-        printf '#!/usr/bin/env bash\n# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）\nVA_DIR="%s"\n' "${VA_DIR}"
+        printf '#!/usr/bin/env bash\n# lgw-box reload-cert hook v2 (panel-cert-sync)\n# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）；若面板当前证书来自外部域名证书文件，同步新证书到面板并重启面板。\nVA_DIR="%s"\n' "${VA_DIR}"
         cat <<'EOS'
 SB_BIN="${VA_DIR}/sing-box/sing-box"
 SB_CONF_DIR="${VA_DIR}/sing-box/conf"
 SB_FRAG_DIR="${SB_CONF_DIR}/config"
+PANEL_DIR="${VA_DIR}/panel"
 set -e
+# P1-4：面板证书同步（cert_meta.json 的 cert_path/key_path 指出面板当前证书的外部源；
+# 自签/PEM 上传无外部源，跳过）。新旧一致时不重启面板；同步失败不影响下面的 sing-box 重建。
+if command -v python3 >/dev/null 2>&1 && [ -f "${PANEL_DIR}/cert_meta.json" ]; then
+    SRC_CRT="$(python3 -c "import json;print(json.load(open('${PANEL_DIR}/cert_meta.json')).get('cert_path') or '')" 2>/dev/null || true)"
+    SRC_KEY="$(python3 -c "import json;print(json.load(open('${PANEL_DIR}/cert_meta.json')).get('key_path') or '')" 2>/dev/null || true)"
+    if [ -n "${SRC_CRT}" ] && [ -f "${SRC_CRT}" ] && [ -n "${SRC_KEY}" ] && [ -f "${SRC_KEY}" ]; then
+        if ! cmp -s "${SRC_CRT}" "${PANEL_DIR}/cert.pem" || ! cmp -s "${SRC_KEY}" "${PANEL_DIR}/key.pem"; then
+            if cp "${SRC_CRT}" "${PANEL_DIR}/cert.pem" && cp "${SRC_KEY}" "${PANEL_DIR}/key.pem"; then
+                chmod 644 "${PANEL_DIR}/cert.pem"
+                chmod 600 "${PANEL_DIR}/key.pem"
+                if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet lgw-box-panel 2>/dev/null; then
+                    systemctl restart lgw-box-panel || true
+                elif command -v rc-service >/dev/null 2>&1; then
+                    rc-service lgw-box-panel restart || true
+                fi
+            fi
+        fi
+    fi
+fi
 "${SB_BIN}" merge config.tmp.json -C "${SB_FRAG_DIR}" -D "${SB_CONF_DIR}"
 "${SB_BIN}" check -c "${SB_CONF_DIR}/config.tmp.json" -D "${SB_CONF_DIR}"
 mv -f "${SB_CONF_DIR}/config.tmp.json" "${SB_CONF_DIR}/config.json"

@@ -300,7 +300,8 @@ def generate_self_signed_cert():
     )
     os.chmod(CERT_FILE, 0o644)
     os.chmod(KEY_FILE, 0o600)
-    _atomic_write_json(CERT_META_FILE, {"mode": "self-signed", "source": "内置 ECDSA 自签名证书（免域名安全加密模式）"})
+    # P1-4：自签证书没有外部源，cert_path/key_path 记 None，续期钩子跳过面板同步
+    _atomic_write_json(CERT_META_FILE, {"mode": "self-signed", "source": "内置 ECDSA 自签名证书（免域名安全加密模式）", "cert_path": None, "key_path": None})
 
 
 def inspect_cert_info() -> dict:
@@ -452,6 +453,8 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
             shutil.copy2(kp_in, tk)
             label = f"服务器路径 ({cp_in})"
             cert_src, key_src = str(cp_in), str(kp_in)  # 节点同步时指向原始域名证书文件
+            # P1-4：面板当前证书的外部源，续期钩子据此同步新证书到面板
+            meta_crt, meta_key = str(cp_in), str(kp_in)
         elif mode == "pem":
             c_pem = (payload.get("cert_pem") or "").strip()
             k_pem = (payload.get("key_pem") or "").strip()
@@ -461,6 +464,8 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
             _atomic_write(tk, (k_pem + "\n").encode("utf-8"))
             label = "网页上传自定义 PEM 证书"
             cert_src, key_src = str(CERT_FILE), str(KEY_FILE)  # PEM 方式证书只存在于面板副本
+            # P1-4：PEM 上传的证书没有外部源，续期钩子跳过面板同步
+            meta_crt, meta_key = None, None
         else:
             return False, "未知的证书更新方式"
 
@@ -478,7 +483,7 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
         shutil.copy2(tk, KEY_FILE)
         os.chmod(CERT_FILE, 0o644)
         os.chmod(KEY_FILE, 0o600)
-        _atomic_write_json(CERT_META_FILE, {"mode": mode, "source": label})
+        _atomic_write_json(CERT_META_FILE, {"mode": mode, "source": label, "cert_path": meta_crt, "key_path": meta_key})
 
     # 不再热加载：对正在服务的 SSLContext 调 load_cert_chain 会卡死 accept
     # 循环（2026-11-30 老板实测：进程活着、端口监听、无报错，就是不接新连接）。
@@ -641,31 +646,66 @@ def discover_certs() -> list:
     return found
 
 
+HOOK_VERSION_MARKER = "# lgw-box reload-cert hook v2 (panel-cert-sync)"
+
+
 def _ensure_reload_cert_hook() -> None:
-    """保证 ACME 续期钩子存在（与 shell 的 reload-cert.sh 同款：合并分片 + 校验 + 重启 sing-box）。
-    只在缺失时写一份，不覆盖已有的。"""
+    """保证 ACME 续期钩子存在（与 shell 的 reload-cert.sh 同款）。
+
+    v2（P1-4）：钩子除重建 sing-box 配置外，还把续期后的新证书同步到面板证书位置并
+    重启面板——否则面板一直用旧证书直到过期（旧钩子只动 sing-box）。
+    面板当前证书的来源记在 cert_meta.json（cert_path/key_path）；自签/PEM 上传的
+    面板证书没有外部源，跳过同步，只做 sing-box 重建。
+    缺失时写一份；已有旧版（无 v2 标记）时重写升级；带 v2 标记的不动。
+    """
     hook = AGENT_BASE / "reload-cert.sh"
     if hook.is_file():
-        return
+        try:
+            if HOOK_VERSION_MARKER in hook.read_text(encoding="utf-8", errors="ignore"):
+                return
+        except Exception:
+            return
+    lines = [
+        "#!/usr/bin/env bash",
+        HOOK_VERSION_MARKER,
+        "# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）；",
+        "# 若面板当前证书来自外部域名证书文件，同步新证书到面板并重启面板。",
+        f"SB_BIN=\"{SB_BIN}\"",
+        f"SB_CONF_DIR=\"{SB_WORK_DIR}\"",
+        f"SB_FRAG_DIR=\"{SB_FRAG_DIR}\"",
+        f"PANEL_DIR=\"{PANEL_DIR}\"",
+        "set -e",
+        "# P1-4：面板证书同步（cert_meta.json 的 cert_path/key_path 指出面板当前证书的外部源；",
+        "# 自签/PEM 上传无外部源，跳过）。新旧一致时不重启面板；同步失败不影响下面的 sing-box 重建。",
+        "if command -v python3 >/dev/null 2>&1 && [ -f \"${PANEL_DIR}/cert_meta.json\" ]; then",
+        "    SRC_CRT=\"$(python3 -c \"import json;print(json.load(open('${PANEL_DIR}/cert_meta.json')).get('cert_path') or '')\" 2>/dev/null || true)\"",
+        "    SRC_KEY=\"$(python3 -c \"import json;print(json.load(open('${PANEL_DIR}/cert_meta.json')).get('key_path') or '')\" 2>/dev/null || true)\"",
+        "    if [ -n \"${SRC_CRT}\" ] && [ -f \"${SRC_CRT}\" ] && [ -n \"${SRC_KEY}\" ] && [ -f \"${SRC_KEY}\" ]; then",
+        "        if ! cmp -s \"${SRC_CRT}\" \"${PANEL_DIR}/cert.pem\" || ! cmp -s \"${SRC_KEY}\" \"${PANEL_DIR}/key.pem\"; then",
+        "            if cp \"${SRC_CRT}\" \"${PANEL_DIR}/cert.pem\" && cp \"${SRC_KEY}\" \"${PANEL_DIR}/key.pem\"; then",
+        "                chmod 644 \"${PANEL_DIR}/cert.pem\"",
+        "                chmod 600 \"${PANEL_DIR}/key.pem\"",
+        "                if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet lgw-box-panel 2>/dev/null; then",
+        "                    systemctl restart lgw-box-panel || true",
+        "                elif command -v rc-service >/dev/null 2>&1; then",
+        "                    rc-service lgw-box-panel restart || true",
+        "                fi",
+        "            fi",
+        "        fi",
+        "    fi",
+        "fi",
+        "\"${SB_BIN}\" merge config.tmp.json -C \"${SB_FRAG_DIR}\" -D \"${SB_CONF_DIR}\"",
+        "\"${SB_BIN}\" check -c \"${SB_CONF_DIR}/config.tmp.json\" -D \"${SB_CONF_DIR}\"",
+        "mv -f \"${SB_CONF_DIR}/config.tmp.json\" \"${SB_CONF_DIR}/config.json\"",
+        "chmod 600 \"${SB_CONF_DIR}/config.json\"",
+        "if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box 2>/dev/null; then",
+        "    systemctl restart sing-box",
+        "elif command -v rc-service >/dev/null 2>&1; then",
+        "    rc-service sing-box restart",
+        "fi",
+    ]
     try:
-        hook.write_text(
-            "#!/usr/bin/env bash\n"
-            "# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）\n"
-            f"SB_BIN=\"{SB_BIN}\"\n"
-            f"SB_CONF_DIR=\"{SB_WORK_DIR}\"\n"
-            f"SB_FRAG_DIR=\"{SB_FRAG_DIR}\"\n"
-            "set -e\n"
-            "\"${SB_BIN}\" merge config.tmp.json -C \"${SB_FRAG_DIR}\" -D \"${SB_CONF_DIR}\"\n"
-            "\"${SB_BIN}\" check -c \"${SB_CONF_DIR}/config.tmp.json\" -D \"${SB_CONF_DIR}\"\n"
-            "mv -f \"${SB_CONF_DIR}/config.tmp.json\" \"${SB_CONF_DIR}/config.json\"\n"
-            "chmod 600 \"${SB_CONF_DIR}/config.json\"\n"
-            "if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box 2>/dev/null; then\n"
-            "    systemctl restart sing-box\n"
-            "elif command -v rc-service >/dev/null 2>&1; then\n"
-            "    rc-service sing-box restart\n"
-            "fi\n",
-            encoding="utf-8",
-        )
+        hook.write_text("\n".join(lines) + "\n", encoding="utf-8")
         os.chmod(hook, 0o755)
     except Exception:
         pass
@@ -1094,7 +1134,8 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
                     shutil.copy2(c, CERT_FILE)
                     shutil.copy2(keys[c.stem], KEY_FILE)
                     os.chmod(KEY_FILE, 0o600)
-                    _atomic_write_json(CERT_META_FILE, {"mode": "auto-tls", "source": f"自动复用域名证书 ({c.name})"})
+                    # P1-4：自动复用的域名证书同样记外部源，续期钩子据此同步到面板
+                    _atomic_write_json(CERT_META_FILE, {"mode": "auto-tls", "source": f"自动复用域名证书 ({c.name})", "cert_path": str(c), "key_path": str(keys[c.stem])})
                     reused = True
                     break
         if not reused:
@@ -2381,28 +2422,60 @@ def qr_svg(data) -> str:
 
 
 # ==================== 订阅分发（F1）====================
+# P1-6：订阅 token 有效期 90 天；创建时间记 auth.json 的 sub_token_created（epoch 秒）
+SUB_TOKEN_TTL_DAYS = 90
+
+
 def get_or_create_sub_token() -> str:
     """订阅 token：32 字节 hex，存 auth.json；首次调用时生成。
-    锁定 #2：生成是 auth.json 读-改-写，内部持 _CONFIG_LOCK（RLock，调用方已持锁时可重入）。"""
+    锁定 #2：生成是 auth.json 读-改-写，内部持 _CONFIG_LOCK（RLock，调用方已持锁时可重入）。
+    P1-6：创建时记 sub_token_created；旧 token 无该字段时用 auth.json 文件 mtime 回填
+    （token 创建不晚于最后一次 auth.json 写盘；极少数情况下 mtime 是改密码等操作的时间，
+    显示的年龄是下限，提醒只会晚不会早）。"""
     with _CONFIG_LOCK:
         try:
             auth = load_auth()
         except Exception:
             return ""
         tok = auth.get("sub_token", "")
+        now = int(time.time())
         if not (isinstance(tok, str) and len(tok) == 64 and all(c in "0123456789abcdef" for c in tok)):
             tok = secrets.token_hex(32)
             auth["sub_token"] = tok
+            auth["sub_token_created"] = now
+            _save_auth(auth)
+        elif not isinstance(auth.get("sub_token_created"), (int, float)) or auth["sub_token_created"] <= 0:
+            try:
+                auth["sub_token_created"] = int(os.path.getmtime(AUTH_FILE))
+            except Exception:
+                auth["sub_token_created"] = now
             _save_auth(auth)
         return tok
 
 
+def sub_token_info() -> dict:
+    """P1-6：订阅 token 有效期信息。created 为创建时间（epoch 秒），days_left 为剩余天数
+    （90 天有效期；可为负数表示已过期）；无记录时两者均为 None。只读，不创建 token。"""
+    try:
+        auth = load_auth()
+    except Exception:
+        return {"created": None, "days_left": None}
+    created = auth.get("sub_token_created")
+    if not isinstance(created, (int, float)) or created <= 0:
+        return {"created": None, "days_left": None}
+    created = int(created)
+    days_left = SUB_TOKEN_TTL_DAYS - (int(time.time()) - created) // 86400
+    return {"created": created, "days_left": days_left}
+
+
 def rotate_sub_token() -> str:
     # 锁定 #2：内部持锁（RLock，handler 已持锁时可重入），读-改-写不被并发改密码等操作打断
+    # P1-6：轮换即新 token 的创建，创建时间同步更新
     with _CONFIG_LOCK:
         auth = load_auth()
         tok = secrets.token_hex(32)
         auth["sub_token"] = tok
+        auth["sub_token_created"] = int(time.time())
         _save_auth(auth)
         return tok
 
@@ -4364,6 +4437,8 @@ def collect_dashboard(pub: str = "") -> dict:
             except Exception:
                 pass
     _relays = _load_relays()
+    # P1-6：订阅 token 有效期信息一并下发，订阅页显示创建时间与剩余天数
+    _tok_info = sub_token_info()
     return {
         "status": {
             "active": active,
@@ -4384,7 +4459,8 @@ def collect_dashboard(pub: str = "") -> dict:
         "system": _sys_resources(),
         "traffic_today": _traffic_today(),
         # F1：订阅链接（登录后可见，相对路径；前端按当前访问地址 location.origin+BASE_PATH 拼绝对地址）
-        "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr},
+        "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr,
+                         "token_created": _tok_info["created"], "token_days_left": _tok_info["days_left"]},
         # F6：中继列表（凭据不下发给前端）
         "relays": [{k: v for k, v in rel.items() if k != "credential"}
                    for tag, rel in sorted(_relays.items())],
@@ -5123,6 +5199,7 @@ button:active{transform:translateY(0);}
   <div class="card">
     <strong style="font-size:15px;">订阅 token 轮换</strong>
     <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前 token 前 8 位：<code id="setSubTok">-</code>；轮换后旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。</div>
+    <div id="setSubTokInfo" style="font-size:12px;margin:0 0 12px;"></div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
       <button class="b-sec" data-act="rotate-sub">重置订阅 token</button>
     </div>
@@ -5611,6 +5688,15 @@ function fmtSyncTime(ts){
   if(!ts)return '-';
   return new Date(ts*1000).toLocaleString();
 }
+// P1-6：订阅 token 有效期状态（90 天）：创建时间 + 剩余天数，≤7 天警告、过期红色
+function subTokenStatus(created,daysLeft){
+  if(!created)return '<span style="color:var(--sub);">订阅 token 创建时间：未知（下次轮换后开始计时）</span>';
+  const when=fmtSyncTime(created);
+  if(daysLeft===null||daysLeft===undefined)return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，有效期未知</span>';
+  if(daysLeft<0)return '<span class="pill pill-err">订阅 token 已过期 '+(-daysLeft)+' 天，请点“重置 token”重新生成</span>';
+  if(daysLeft<=7)return '<span class="pill pill-warn">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（90 天有效期），即将到期请及时重置</span>';
+  return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（90 天有效期）</span>';
+}
 // 总监 P1-1：clash_api 断开时按原因给诊断引导（后端 /api/traffic 已回 reason）
 const _CLASH_DIAG={
   down:'诊断：sing-box 未运行或未监听 9090。检查 00_base.json 的 experimental.clash_api 是否开启（端口 9090），或点仪表盘「重启服务」重建配置。',
@@ -5775,7 +5861,9 @@ async function renderSub(d){
   ];
   // CUE §4：订阅链接与二维码默认遮挡，按需揭示；复制按钮照常复制完整链接
   window._preQr=d.subscription.qr||{};
-  box.innerHTML=defs.map(df=>{
+  // P1-6：订阅 token 有效期状态置于三种格式上方
+  const _tokStatus='<div style="margin-bottom:12px;">'+subTokenStatus(d.subscription.token_created,d.subscription.token_days_left)+'</div>';
+  box.innerHTML=_tokStatus+defs.map(df=>{
     const url=origin+BASE_PATH+d.subscription.urls[df.key];
     return `<div class="subBlock" data-key="${df.key}" style="margin-bottom:14px;">
       <div style="font-size:13px;margin-bottom:6px;">${esc(df.label)}</div>
@@ -5792,7 +5880,7 @@ async function rotateSub(){
   if(!confirm('确定重置订阅 token 吗？影响：旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。恢复：重置后在订阅管理页复制新的三个链接/二维码重新发给客户端；旧 token 无法找回，旧链接永久失效。'))return;
   const r=await req('/api/sub/rotate',{method:'POST'});
   msg(r.message||r.error);
-  if(r.ok)refresh();
+  if(r.ok){refresh();loadSettings();}
 }
 async function addRelay(){
   const body={
@@ -5956,6 +6044,8 @@ async function loadSettings(){
     document.getElementById('setModeCur').textContent=d.use_https?'HTTPS 加密':'HTTP 明文（仅本机）';
     document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
     document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
+    // P1-6：订阅 token 有效期
+    document.getElementById('setSubTokInfo').innerHTML=subTokenStatus(d.sub_token_created,d.sub_token_days_left);
     document.getElementById('setUserCur').textContent=d.username||'admin';
     // 第四批⑦：自定义访问路径回显（未配置显示跟随当前访问地址）
     document.getElementById('setBasePathCur').textContent=d.base_path||'（未配置，跟随当前访问地址）';
@@ -6516,10 +6606,16 @@ class Handler(BaseHTTPRequestHandler):
                 _uname = load_auth().get("username", "admin")
             except Exception:
                 _uname = "admin"
+            # P1-6：先确保 token 存在（首次调用会创建并记时间），再读有效期信息；
+            # 顺序反了会导致首次返回 created/days_left 为 None
+            _sub_prefix = get_or_create_sub_token()[:8]
+            _tok_info = sub_token_info()
             return self.reply_json(200, {"ok": True, "port": mode["port"], "use_https": mode["use_https"],
                                          "bbr_enabled": bbr["enabled"], "bbr_current": bbr["current"],
                                          "username": _uname, "base_path": get_panel_base_path(),
-                                         "sub_token_prefix": get_or_create_sub_token()[:8]})
+                                         "sub_token_prefix": _sub_prefix,
+                                         "sub_token_created": _tok_info["created"],
+                                         "sub_token_days_left": _tok_info["days_left"]})
 
         if self.path == "/api/settings/base_path":
             b = self.body_json()
@@ -6613,7 +6709,11 @@ class Handler(BaseHTTPRequestHandler):
             with _CONFIG_LOCK:
                 tok = rotate_sub_token()
             audit_log("sub-rotate", f"订阅 token 已重置，新 token 前 8 位 {tok[:8]}", ip)
+            _tok_info = sub_token_info()
             return self.reply_json(200, {"ok": True, "urls": sub_urls(tok), "token_prefix": tok[:8],
+                                         # P1-6：新 token 的创建时间与剩余天数
+                                         "sub_token_created": _tok_info["created"],
+                                         "sub_token_days_left": _tok_info["days_left"],
                                          "message": "订阅 token 已重置，旧订阅链接立即失效，请重新复制新链接。"})
 
         if self.path == "/api/relay/add":
@@ -6690,6 +6790,9 @@ def main():
     if init_pass is None:
         init_pass = os.environ.get("LGW_PANEL_PASSWORD") or os.environ.get("LGW_INIT_PASS") or None
     init_security(args.init_user, init_pass, args.port, use_https=_mode)
+    # P1-4：全新安装（--init-only）也要生成续期钩子；正常启动时同样确保钩子存在
+    # （旧版钩子无 v2 标记时顺带升级，见 _ensure_reload_cert_hook）。
+    _ensure_reload_cert_hook()
     if args.init_only:
         return
 
