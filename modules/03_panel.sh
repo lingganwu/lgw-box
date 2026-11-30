@@ -260,8 +260,10 @@ update_lgw_box_suite() {
     bak_d="${VA_DIR}/.backup/$(date +%Y%m%d-%H%M%S)"
     msg_info "\n---> 正在从 GitHub (${slug}@${branch}) 在线更新 lgw-box..."
     # #44: 更新前后对比 sha，相同提示已是最新
+    # （2026-11-30 教训：GH_PROXY 镜像会缓存 API 响应，刚推的新提交查不到，
+    #  误判“已是最新”。加 Cache-Control: no-cache + 时间戳破缓存，强制取新鲜 sha。）
     local new_sha old_sha
-    new_sha="$(curl -fsSL "$(github_url "https://api.github.com/repos/${slug}/commits/heads/${branch}")" 2>/dev/null | grep -o '"sha": "[a-f0-9]*"' | head -n 1 | cut -d'"' -f4 || true)"
+    new_sha="$(curl -fsSL -H "Cache-Control: no-cache" "$(github_url "https://api.github.com/repos/${slug}/commits/heads/${branch}?t=$(date +%s)")" 2>/dev/null | grep -o '"sha": "[a-f0-9]*"' | head -n 1 | cut -d'"' -f4 || true)"
     old_sha="$(awk '{print $1}' "${VA_DIR}/.version" 2>/dev/null || true)"
     if [[ -n "${new_sha}" && -n "${old_sha}" && "${new_sha}" == "${old_sha}" ]]; then
         msg_ok " ---> 已是最新版本（${new_sha:0:12}），无需更新。"
