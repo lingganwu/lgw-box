@@ -66,13 +66,15 @@ lgw
 - 重启 sing-box 服务
 - 查看订阅链接、一键复制 Base64 聚合订阅
 - 小白一键建节点：全新空机器登录面板点一下，后台自动下载 sing-box 核心、配好服务并生成节点
+- 面板一键部署节点：VLESS Reality、Hysteria2、Shadowsocks-2022、TUIC v5、Trojan、AnyTLS 六个协议都能在面板里点一下部署（端口可填可随机，重复部署先弹确认框），自动写分片、开防火墙端口、做 sing-box 预检，失败自动回滚
 - 自定义 SSL 证书上传 / 路径替换：支持网页上传 `.crt` / `.key`、粘贴 PEM 文本、或填写服务器已有证书路径；后台自动用 openssl 校验公私钥是否匹配，匹配后零停机热加载，填错自动拦截不崩面板，带“一键恢复默认自签证书”兜底；服务器上有多个域名证书时，部署节点会列出可用证书供选择，默认用上次用过的那张
+- 证书自动申请与自动发现：面板「SSL 证书设置」里填域名可直接自动申请证书（acme.sh，HTTP-01 单域名，EC-256，80 端口空闲走 standalone、被占走 webroot，签完自动应用到面板）；服务器上已有的证书（`/etc/lgw-box/tls/`、acme.sh、certbot、1Panel）会自动发现并列出，点一下就能用
 - 协议推荐与域名决策卡片：面板首页直接写明各协议优劣、推荐原因及是否需要域名
 
 **自定义访问路径与 Caddy 反代自动跟随：**
 
-- 面板支持自定义访问路径（设置页「面板访问路径」，如 `/lgw`；留空 = 跟随当前访问地址，默认 `/lgw-panel/`）。
-- 面板经 Caddy 反代域名访问时，装面板会自动装一个 **Caddy 看守**（`modules/04_caddy_watch.sh`）：面板改访问路径或端口后，看守读 `auth.json` 里的 `base_path` / `port` / `use_https`，重写 Caddy 面板路由片段并 reload Caddy，约 2 分钟内生效（面板改完立即 touch 标记，systemd path 单元会立刻触发一轮）。
+- 面板支持自定义访问路径（设置页「面板访问路径」）：**设什么路径，无端口访问就是什么路径**——设 `/lgw`，域名访问就是 `https://域名/lgw/`；设 `/panel` 就是 `https://域名/panel/`。`/lgw-panel/` 不是固定值，只是留空时的默认值；留空 = 跟随当前访问地址（面板自动推导）。
+- 面板经 Caddy 反代域名访问时，装面板会自动装一个 **Caddy 看守**（`modules/04_caddy_watch.sh`）：面板改访问路径或端口后，看守读 `auth.json` 里的 `base_path` / `port` / `use_https`，重写 Caddy 面板路由片段并 reload Caddy。改完立即触发（systemd path 单元监听标记），无 systemd 时 cron 每 2 分钟同步一次。
 - 看守只写自己的片段文件（默认 `/etc/caddy/lgw-box-panel.caddyfile`），绝不改主 Caddyfile、不动 `/muse/` 等其他路由；只读 `auth.json` 的三个字段，不读密码/token。
 - **只需手动做一次**：在主 Caddyfile 的域名 site 块里加一行 `import /etc/caddy/lgw-box-panel.caddyfile`，再 reload 一次 Caddy。装面板时若检测到 Caddy，会打印这一步的提示。
 - 看守装不上（没装 Caddy、或 Caddy 在 Docker 里）也不影响面板本身；Caddy 在 Docker 里时，在 `/etc/lgw-box/caddy-watch.conf` 里填 `LGW_CADDY_RELOAD_CMD`（如 `docker exec caddy caddy reload`）。状态查看：`/etc/lgw-box/caddy-watch.sh status`；日志：`/etc/lgw-box/caddy-watch.log`。
@@ -92,10 +94,10 @@ lgw
 安装完成后，终端输入 `lgw` 即可调出管理菜单：
 
 ```
-1. [网页管理面板] 安装 / 管理 HTTPS 网页控制台（含一键建节点 & 自定义证书）
+1. [网页管理面板] 安装 / 管理 HTTP/HTTPS 网页控制台（含一键建节点 & 自定义证书）
 2. [默认主力推荐] 一键部署 VLESS + Reality + Vision（免域名、在常见检测下抗封锁较好）
 3. [跨洋高速档位] 一键部署 Hysteria2 速度档（免域名可用/UDP抗丢包满速）
-4. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS 或删除单个节点
+4. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS / Shadowsocks 2022 或删除单个节点
 5. [用户与订阅] 查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅
 6. [网络内核调优] 一键开启 BBR + FQ 并放大 32MB TCP/UDP 缓冲区
 7. [证书与分流] 申请域名证书 / Socks5 落地分流 / 端口跳跃 / 屏蔽 BT
@@ -133,16 +135,17 @@ lgw
 
 ```
 lgw-box/
-├── install.sh # 入口脚本（约 105 行）：自举 + 加载 modules + 主菜单
+├── install.sh # 入口脚本（约 186 行）：自举 + 加载 modules + 主菜单
 ├── modules/
 │ ├── 01_env.sh # 环境检测、系统识别、依赖安装、防火墙
 │ ├── 02_singbox.sh # sing-box 核心安装、协议部署、用户管理、订阅、BBR
-│ └── 03_panel.sh # 面板安装/启停、证书管理、菜单集成
+│ ├── 03_panel.sh # 面板安装/启停、证书管理、菜单集成
+│ └── 04_caddy_watch.sh # Caddy 反代看守：面板改路径/端口后自动同步 Caddy 路由片段
 ├── panel/
 │ └── server.py # 零依赖 HTTPS 网页管理面板（Python3 标准库）
 ├── documents/
 │ └── sing-box.json # 客户端分流模板（离线备用，需先填入真实节点信息）
-├──.github/workflows/ci.yml # CI：bash -n、py_compile、密钥扫描、面板冒烟测试
+├──.github/workflows/ci.yml # CI：bash -n、shellcheck、py_compile、ruff、密钥扫描、面板冒烟测试
 ├──.gitignore # 运行时密钥与本地构建文件（永不提交）
 └── LICENSE # AGPL-3.0
 ```

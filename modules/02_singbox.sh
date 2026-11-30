@@ -620,9 +620,12 @@ deploy_shadowsocks2022_cli() {
     users_json="$(ensure_users_json)" || return 1
     ss_users_json="$(build_ss_users_json "${users_json}")"
 
+    # 1.14 要求：2022-blake3 入站必须有顶层 password（PSK），只有 users[].password
+    # 时 initialize 报 missing psk；取首个用户的密钥（ensure_users_json 保证非空）。
     if ! frag_json="$(jq -n --argjson port "${port}" --argjson users "${ss_users_json}" '
     {"inbounds": [{"type": "shadowsocks", "tag": "Shadowsocks-2022", "listen": "::", "listen_port": $port,
       "method": "2022-blake3-aes-128-gcm",
+      "password": $users[0].password,
       "users": $users}]}')"; then
         msg_err "生成 Shadowsocks 2022 配置失败。"
         return 1

@@ -1459,12 +1459,16 @@ def _ensure_base_sections(doc: dict):
     """往 00_base.json 里接入 SRS 规则集 + 国内外分离 DNS + clash_api（F4/F5）。
     幂等：rule_set 与规则只补缺失项，不动其他自定义内容；DNS 整段由面板管理。"""
     doc["log"] = {"level": "warn", "timestamp": True}
+    # sing-box 1.14 已移除旧版 DNS server 格式（address/strategy/detour 逐 server 写）：
+    # server 一律用 type + server，strategy/final 只放顶层，与 modules/02_singbox.sh 的
+    # ensure_sb_base_json 模板一致；旧格式 merge 直接 FATAL（legacy DNS server formats
+    # are deprecated in 1.12.0 and removed in 1.14.0）。
     doc["dns"] = {
         "servers": [
-            {"tag": "dns_direct", "address": "223.5.5.5", "strategy": "prefer_ipv4", "detour": "direct"},
-            {"tag": "dns_proxy", "address": "https://1.1.1.1/dns-query", "strategy": "prefer_ipv4", "detour": "direct"},
-            {"tag": "dns_fakeip", "address": "fakeip", "strategy": "prefer_ipv4",
-             "fakeip": {"enabled": True, "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"}},
+            {"tag": "dns_direct", "type": "udp", "server": "223.5.5.5"},
+            {"tag": "dns_proxy", "type": "https", "server": "1.1.1.1", "server_port": 443, "path": "/dns-query"},
+            {"tag": "dns_fakeip", "type": "fakeip",
+             "inet4_range": "198.18.0.0/15", "inet6_range": "fc00::/18"},
             {"tag": "local", "type": "local"},
         ],
         "rules": [
@@ -2798,6 +2802,32 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
     return True, f"节点 [{tag}] 已更新：" + "；".join(changed) + "，已平滑重启。"
 
 
+def _pick_node_tls() -> tuple[str, str, str]:
+    """取节点 TLS 材料（TUIC/Trojan/AnyTLS 一键部署共用，与 HY2 分支同一规则）：
+    无自签证书时先生成；/etc/lgw-box/tls 下有域名证书则优先采用，否则用面板自签证书。
+    返回 (cert_path, key_path, sni)。"""
+    if not CERT_FILE.is_file() or not KEY_FILE.is_file():
+        generate_self_signed_cert()
+    c_path, k_path, sni_val = str(CERT_FILE), str(KEY_FILE), "www.bing.com"
+    tls_dir = AGENT_BASE / "tls"
+    if tls_dir.is_dir():
+        crts = sorted(p for p in tls_dir.glob("*.crt") if p.stat().st_size > 0)
+        keys = {k.stem: k for k in tls_dir.glob("*.key") if k.stat().st_size > 0}
+        for c in crts:
+            if c.stem in keys:
+                c_path, k_path, sni_val = str(c), str(keys[c.stem]), c.stem
+                break
+    return c_path, k_path, sni_val
+
+
+def _tuic_uuid(cred: str) -> str:
+    """TUIC 的 uuid 字段必须是合法 UUID：凭据本身是 UUID 就复用，否则新生成一个
+    （base_users 的凭据可能是密码串，直接当 uuid 写会让 sing-box check 报错）。"""
+    if cred and re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", cred):
+        return cred
+    return uuid_v4()
+
+
 def quick_deploy_node(payload: dict) -> tuple[bool, str, dict]:
     """面板一键部署入口：加配置锁（#62）与异常兜底（#60），保证任何异常都返回 JSON 而不是断开连接。
     返回 (ok, msg, extra)：extra 为 {} 或 {"confirm_required": True, "existing": {...}}（F11）。"""
@@ -2981,8 +3011,11 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                     "tag": "Shadowsocks-2022",
                     "listen": "::",
                     "listen_port": port,
-                    "network": "tcp,udp",
                     "method": SS2022_METHOD,
+                    # sing-box 1.14 要求：2022-blake3 入站必须有顶层 password（PSK），
+                    # 只有 users[].password 时 initialize 报 missing psk；取首个用户的
+                    # 密钥，与现网单用户分片（顶层 password）同一机制。
+                    "password": ss_users[0]["password"] if ss_users else _new_ss2022_key(),
                     "users": ss_users,
                 }
             ]
@@ -2990,6 +3023,116 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         open_firewall_port(port, "tcp")
         open_firewall_port(port, "udp")
+
+    elif proto == "tuic":
+        # TUIC v5：模板与 modules/02_singbox.sh 的扩展部署（09_tuic_inbounds.json）一致
+        target_name = "09_tuic_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "UDP 端口")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        c_path, k_path, sni_val = _pick_node_tls()
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "tuic",
+                    "tag": "TUIC-v5",
+                    "listen": "::",
+                    "listen_port": port,
+                    "congestion_control": "bbr",
+                    "users": [{"name": f"{p}-TUIC_v5", "uuid": _tuic_uuid(c), "password": c} for p, c in base_users],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": sni_val,
+                        "alpn": ["h3"],
+                        "certificate_path": c_path,
+                        "key_path": k_path,
+                    },
+                }
+            ]
+        }
+        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        open_firewall_port(port, "udp")
+
+    elif proto == "trojan":
+        # Trojan-TLS：模板与 modules/02_singbox.sh 的扩展部署（04_trojan_TCP_inbounds.json）一致
+        target_name = "04_trojan_TCP_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        c_path, k_path, sni_val = _pick_node_tls()
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "trojan",
+                    "tag": "Trojan-TLS",
+                    "listen": "::",
+                    "listen_port": port,
+                    "users": [{"name": f"{p}-Trojan_TLS", "password": c} for p, c in base_users],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": sni_val,
+                        "certificate_path": c_path,
+                        "key_path": k_path,
+                    },
+                }
+            ]
+        }
+        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        open_firewall_port(port, "tcp")
+
+    elif proto == "anytls":
+        # AnyTLS：模板与 modules/02_singbox.sh 的扩展部署（13_anytls_inbounds.json）一致
+        target_name = "13_anytls_inbounds.json"
+        ok_p, port, err_p = parse_int(payload.get("port"), secrets.randbelow(10000) + 40000, 1, 65535, "端口号")
+        if not ok_p:
+            return False, err_p, {}
+        conflict = check_port_conflict(port, target_name)
+        if conflict:
+            return False, conflict, {}
+        # F11：同协议分片已存在时先返回确认请求
+        _cf = _existing_node_info(target_name)
+        if _cf and not payload.get("force"):
+            return False, f"已存在同协议节点 [{_cf['tag']}]（端口 {_cf['port']}，{_cf['users']} 个用户），重新部署将覆盖", {"confirm_required": True, "existing": _cf}
+        c_path, k_path, sni_val = _pick_node_tls()
+        target_f = SB_FRAG_DIR / target_name
+        old_raw = target_f.read_bytes() if target_f.is_file() else None
+        doc = {
+            "inbounds": [
+                {
+                    "type": "anytls",
+                    "tag": "AnyTLS",
+                    "listen": "::",
+                    "listen_port": port,
+                    "users": [{"name": f"{p}-AnyTLS", "password": c} for p, c in base_users],
+                    "tls": {
+                        "enabled": True,
+                        "server_name": sni_val,
+                        "certificate_path": c_path,
+                        "key_path": k_path,
+                    },
+                }
+            ]
+        }
+        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        open_firewall_port(port, "tcp")
     else:
         return False, "未知协议类型", {}
 
@@ -3022,7 +3165,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         merge_and_validate()
         control_singbox("restart")
         return False, f"重启 sing-box 失败，未生效、已还原旧配置：{svc_err}", {}
-    if proto == "reality":
+    if proto in ("reality", "trojan", "anytls"):
         p_label = f"TCP {port}"
     elif proto == "shadowsocks":
         p_label = f"TCP/UDP {port}"
@@ -3224,6 +3367,36 @@ def _valid_pub_origin(pub: str) -> str:
     return pub.rstrip("/") or pub
 
 
+def get_panel_version() -> str:
+    """面板版本（T20261130-024）：优先读 AGENT_BASE/VERSION 语义版本（如 1.0.0），
+    再拼 AGENT_BASE/.version 的 commit sha 前 7 位；VERSION 缺失时退回 sha，
+    两者都没有显示“未知”。与 install.sh 菜单版本显示同一规则。"""
+    ver = ""
+    try:
+        vf = AGENT_BASE / "VERSION"
+        if vf.is_file():
+            ver = vf.read_text(encoding="utf-8").splitlines()[0].strip() if vf.read_text(encoding="utf-8").splitlines() else ""
+            ver = ver.strip()
+    except Exception:
+        ver = ""
+    sha = ""
+    try:
+        sf = AGENT_BASE / ".version"
+        if sf.is_file():
+            parts = sf.read_text(encoding="utf-8").split()
+            if parts:
+                sha = parts[0][:7]
+    except Exception:
+        sha = ""
+    if ver and sha:
+        return f"{ver} ({sha})"
+    if ver:
+        return ver
+    if sha:
+        return sha
+    return "未知"
+
+
 def collect_dashboard(pub: str = "") -> dict:
     pub_ip = get_public_ip()
     active = is_singbox_active()
@@ -3314,6 +3487,7 @@ def collect_dashboard(pub: str = "") -> dict:
         "status": {
             "active": active,
             "version": ver,
+            "panel_version": get_panel_version(),
             "bbr": f"{bbr} (Socket缓冲 {rmem})",
             "public_ip": pub_ip,
             "load": f"{load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}",
@@ -3634,6 +3808,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
     <div class="grid">
       <div class="stat"><div class="k">sing-box 状态</div><div class="v" id="vState">-</div></div>
       <div class="stat"><div class="k">核心版本</div><div class="v" id="vVer">-</div></div>
+      <div class="stat"><div class="k">面板版本</div><div class="v" id="vPanelVer">-</div></div>
       <div class="stat"><div class="k">拥塞控制 & 缓冲</div><div class="v" id="vBbr">-</div></div>
       <div class="stat"><div class="k">VPS 公网 IP / 负载</div><div class="v" id="vIp">-</div></div>
       <div class="stat"><div class="k">面板访问模式</div><div class="v" id="vMode">-</div></div>
@@ -3694,6 +3869,18 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
 <label class="fld"><span class="fld-t">SS2022 端口（40000-49999 随机）</span><input id="sPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
 <button class="b-pri" data-act="quick-create" data-proto="shadowsocks">一键部署 SS2022</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">TUIC 端口（40000-49999 随机）</span><input id="tPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="tuic">一键部署 TUIC</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">Trojan 端口（40000-49999 随机）</span><input id="trPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="trojan">一键部署 Trojan</button>
+</div>
+<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+<label class="fld"><span class="fld-t">AnyTLS 端口（40000-49999 随机）</span><input id="aPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="anytls">一键部署 AnyTLS</button>
 </div>
 </div>
 <details id="guideDetails" open style="margin-top:14px;">
@@ -4087,6 +4274,12 @@ async function quickCreate(proto, force){
     body={proto,port:document.getElementById('rPort').value.trim(),sni:document.getElementById('rSni').value.trim()||'addons.mozilla.org'};
   }else if(proto==='shadowsocks'){
     body={proto,port:document.getElementById('sPort').value.trim()};
+  }else if(proto==='tuic'){
+    body={proto,port:document.getElementById('tPort').value.trim()};
+  }else if(proto==='trojan'){
+    body={proto,port:document.getElementById('trPort').value.trim()};
+  }else if(proto==='anytls'){
+    body={proto,port:document.getElementById('aPort').value.trim()};
   }else{
     body={proto,port:document.getElementById('hPort').value.trim(),down_mbps:document.getElementById('hDown').value.trim()||'300',up_mbps:'100'};
   }
@@ -4123,6 +4316,7 @@ async function refresh(){
     document.getElementById('dirInfo').textContent='配置分片目录: '+s.frag_dir+' | 终端快捷调出命令: lgw';
     document.getElementById('vState').innerHTML=s.active?'<span class="tag tag-ok">运行中 (Active)</span>':'<span class="tag tag-err">未运行</span>';
     document.getElementById('vVer').textContent=s.version;
+    document.getElementById('vPanelVer').textContent=s.panel_version||'-';
     document.getElementById('vBbr').textContent=s.bbr;
     document.getElementById('vIp').textContent=s.public_ip+' ('+s.load+')';
     // 公网 IP 拿不到时状态栏红色横幅（#41）
