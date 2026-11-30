@@ -2423,7 +2423,64 @@ def qr_svg(data) -> str:
 
 # ==================== 订阅分发（F1）====================
 # P1-6：订阅 token 有效期 90 天；创建时间记 auth.json 的 sub_token_created（epoch 秒）
-SUB_TOKEN_TTL_DAYS = 90
+# 轮换开关：auth.json 的 sub_token_rotate_enabled（bool，默认 true）与 sub_token_ttl_days
+# （int，默认 90 天）；旧 auth.json 无这两个字段时按默认值读，不崩、不强制回填。
+# /sub 本身不做强制过期拦截（只比对 token），开关关时只影响显示提醒。
+SUB_TOKEN_TTL_DAYS_DEFAULT = 90
+SUB_TOKEN_TTL_DAYS_MIN = 1
+SUB_TOKEN_TTL_DAYS_MAX = 3650
+
+
+def _sub_token_ttl_days_from(auth: dict) -> int:
+    v = (auth or {}).get("sub_token_ttl_days")
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return SUB_TOKEN_TTL_DAYS_DEFAULT
+    v = int(v)
+    if v < SUB_TOKEN_TTL_DAYS_MIN or v > SUB_TOKEN_TTL_DAYS_MAX:
+        return SUB_TOKEN_TTL_DAYS_DEFAULT
+    return v
+
+
+def _sub_token_rotate_enabled_from(auth: dict) -> bool:
+    v = (auth or {}).get("sub_token_rotate_enabled")
+    if not isinstance(v, bool):
+        return True
+    return v
+
+
+def get_sub_token_ttl_days() -> int:
+    """订阅 token 有效期天数（auth.json 的 sub_token_ttl_days，默认 90）。"""
+    try:
+        return _sub_token_ttl_days_from(load_auth())
+    except Exception:
+        return SUB_TOKEN_TTL_DAYS_DEFAULT
+
+
+def get_sub_token_rotate_enabled() -> bool:
+    """订阅 token 到期轮换开关（auth.json 的 sub_token_rotate_enabled，默认 true）。"""
+    try:
+        return _sub_token_rotate_enabled_from(load_auth())
+    except Exception:
+        return True
+
+
+def set_sub_token_settings(rotate_enabled=None, ttl_days=None) -> tuple[bool, str]:
+    """写订阅 token 轮换开关/有效期天数（auth.json 读-改-写，调用方持 _CONFIG_LOCK）。
+    只改传了的字段；ttl_days 须为 1~3650 的整数，rotate_enabled 须为 bool。"""
+    auth = load_auth()
+    if rotate_enabled is not None:
+        if not isinstance(rotate_enabled, bool):
+            return False, "rotate_enabled 须为 true/false"
+        auth["sub_token_rotate_enabled"] = rotate_enabled
+    if ttl_days is not None:
+        if isinstance(ttl_days, bool) or not isinstance(ttl_days, (int, float)):
+            return False, "ttl_days 须为 1~3650 的整数天数"
+        ttl_days = int(ttl_days)
+        if ttl_days < SUB_TOKEN_TTL_DAYS_MIN or ttl_days > SUB_TOKEN_TTL_DAYS_MAX:
+            return False, "ttl_days 须为 1~3650 的整数天数"
+        auth["sub_token_ttl_days"] = ttl_days
+    _save_auth(auth)
+    return True, "订阅 token 设置已保存"
 
 
 def get_or_create_sub_token() -> str:
@@ -2455,17 +2512,27 @@ def get_or_create_sub_token() -> str:
 
 def sub_token_info() -> dict:
     """P1-6：订阅 token 有效期信息。created 为创建时间（epoch 秒），days_left 为剩余天数
-    （90 天有效期；可为负数表示已过期）；无记录时两者均为 None。只读，不创建 token。"""
+    （按配置的有效期天数；可为负数表示已过期）；无记录时两者均为 None。只读，不创建 token。
+    轮换开关：rotate_enabled 关时 days_left 为 None（token 不过期，只显示创建时间）；
+    ttl_days 为当前配置的有效期天数。"""
     try:
         auth = load_auth()
     except Exception:
-        return {"created": None, "days_left": None}
+        return {"created": None, "days_left": None, "rotate_enabled": True,
+                "ttl_days": SUB_TOKEN_TTL_DAYS_DEFAULT}
     created = auth.get("sub_token_created")
+    rotate_enabled = _sub_token_rotate_enabled_from(auth)
+    ttl_days = _sub_token_ttl_days_from(auth)
     if not isinstance(created, (int, float)) or created <= 0:
-        return {"created": None, "days_left": None}
+        return {"created": None, "days_left": None, "rotate_enabled": rotate_enabled,
+                "ttl_days": ttl_days}
     created = int(created)
-    days_left = SUB_TOKEN_TTL_DAYS - (int(time.time()) - created) // 86400
-    return {"created": created, "days_left": days_left}
+    if not rotate_enabled:
+        return {"created": created, "days_left": None, "rotate_enabled": False,
+                "ttl_days": ttl_days}
+    days_left = ttl_days - (int(time.time()) - created) // 86400
+    return {"created": created, "days_left": days_left, "rotate_enabled": True,
+            "ttl_days": ttl_days}
 
 
 def rotate_sub_token() -> str:
@@ -4460,7 +4527,9 @@ def collect_dashboard(pub: str = "") -> dict:
         "traffic_today": _traffic_today(),
         # F1：订阅链接（登录后可见，相对路径；前端按当前访问地址 location.origin+BASE_PATH 拼绝对地址）
         "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr,
-                         "token_created": _tok_info["created"], "token_days_left": _tok_info["days_left"]},
+                         "token_created": _tok_info["created"], "token_days_left": _tok_info["days_left"],
+                         "token_rotate_enabled": _tok_info["rotate_enabled"],
+                         "token_ttl_days": _tok_info["ttl_days"]},
         # F6：中继列表（凭据不下发给前端）
         "relays": [{k: v for k, v in rel.items() if k != "credential"}
                    for tag, rel in sorted(_relays.items())],
@@ -5130,6 +5199,12 @@ button:active{transform:translateY(0);}
       </div>
       <button class="b-sec" data-act="rotate-sub">重置订阅 token</button>
     </div>
+    <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px;font-size:13px;">
+      <label style="display:flex;gap:6px;align-items:center;"><input type="checkbox" id="subRotateChk" checked> 到期轮换</label>
+      <label style="display:flex;gap:6px;align-items:center;">有效期 <input id="subTtlIn" type="number" min="1" max="3650" value="90" style="width:80px;"> 天</label>
+      <button class="b-sec" data-act="save-sub-token">保存轮换设置</button>
+      <span style="color:var(--sub);font-size:12px;">关掉轮换后 token 不过期，订阅链接一直有效（/sub 不做强制过期拦截）。</span>
+    </div>
     <div id="subList" style="margin-top:12px;"></div>
   </div>
   </div>
@@ -5688,14 +5763,17 @@ function fmtSyncTime(ts){
   if(!ts)return '-';
   return new Date(ts*1000).toLocaleString();
 }
-// P1-6：订阅 token 有效期状态（90 天）：创建时间 + 剩余天数，≤7 天警告、过期红色
-function subTokenStatus(created,daysLeft){
+// P1-6：订阅 token 有效期状态（默认 90 天）：创建时间 + 剩余天数，≤7 天警告、过期红色
+// 轮换开关：rotateEnabled===false 时不过期，只显示创建时间，不倒计时、不警告
+function subTokenStatus(created,daysLeft,rotateEnabled,ttlDays){
   if(!created)return '<span style="color:var(--sub);">订阅 token 创建时间：未知（下次轮换后开始计时）</span>';
   const when=fmtSyncTime(created);
+  const ttl=(ttlDays&&ttlDays>0)?ttlDays:90;
+  if(rotateEnabled===false)return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，轮换已关闭（不过期，订阅链接一直有效）</span>';
   if(daysLeft===null||daysLeft===undefined)return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，有效期未知</span>';
   if(daysLeft<0)return '<span class="pill pill-err">订阅 token 已过期 '+(-daysLeft)+' 天，请点“重置 token”重新生成</span>';
-  if(daysLeft<=7)return '<span class="pill pill-warn">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（90 天有效期），即将到期请及时重置</span>';
-  return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（90 天有效期）</span>';
+  if(daysLeft<=7)return '<span class="pill pill-warn">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（'+ttl+' 天有效期），即将到期请及时重置</span>';
+  return '<span style="color:var(--sub);">订阅 token 创建于 '+esc(when)+'，剩余 '+daysLeft+' 天（'+ttl+' 天有效期）</span>';
 }
 // 总监 P1-1：clash_api 断开时按原因给诊断引导（后端 /api/traffic 已回 reason）
 const _CLASH_DIAG={
@@ -5861,8 +5939,12 @@ async function renderSub(d){
   ];
   // CUE §4：订阅链接与二维码默认遮挡，按需揭示；复制按钮照常复制完整链接
   window._preQr=d.subscription.qr||{};
-  // P1-6：订阅 token 有效期状态置于三种格式上方
-  const _tokStatus='<div style="margin-bottom:12px;">'+subTokenStatus(d.subscription.token_created,d.subscription.token_days_left)+'</div>';
+  // P1-6：订阅 token 有效期状态置于三种格式上方；轮换开关与有效期控件回填当前值
+  const _tokStatus='<div style="margin-bottom:12px;">'+subTokenStatus(d.subscription.token_created,d.subscription.token_days_left,d.subscription.token_rotate_enabled,d.subscription.token_ttl_days)+'</div>';
+  const _chk=document.getElementById('subRotateChk');
+  if(_chk)_chk.checked=d.subscription.token_rotate_enabled!==false;
+  const _ttl=document.getElementById('subTtlIn');
+  if(_ttl)_ttl.value=d.subscription.token_ttl_days||90;
   box.innerHTML=_tokStatus+defs.map(df=>{
     const url=origin+BASE_PATH+d.subscription.urls[df.key];
     return `<div class="subBlock" data-key="${df.key}" style="margin-bottom:14px;">
@@ -5879,6 +5961,15 @@ async function renderSub(d){
 async function rotateSub(){
   if(!confirm('确定重置订阅 token 吗？影响：旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。恢复：重置后在订阅管理页复制新的三个链接/二维码重新发给客户端；旧 token 无法找回，旧链接永久失效。'))return;
   const r=await req('/api/sub/rotate',{method:'POST'});
+  msg(r.message||r.error);
+  if(r.ok){refresh();loadSettings();}
+}
+async function saveSubTokenSettings(){
+  const chk=document.getElementById('subRotateChk');
+  const ttlEl=document.getElementById('subTtlIn');
+  const ttl=parseInt(((ttlEl&&ttlEl.value)||'').trim(),10);
+  if(!ttl||ttl<1||ttl>3650)return msg('有效期须为 1~3650 天的整数');
+  const r=await req('/api/settings/sub_token',{method:'POST',body:JSON.stringify({rotate_enabled:!!(chk&&chk.checked),ttl_days:ttl})});
   msg(r.message||r.error);
   if(r.ok){refresh();loadSettings();}
 }
@@ -6044,8 +6135,8 @@ async function loadSettings(){
     document.getElementById('setModeCur').textContent=d.use_https?'HTTPS 加密':'HTTP 明文（仅本机）';
     document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
     document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
-    // P1-6：订阅 token 有效期
-    document.getElementById('setSubTokInfo').innerHTML=subTokenStatus(d.sub_token_created,d.sub_token_days_left);
+    // P1-6：订阅 token 有效期（带轮换开关与有效期天数）
+    document.getElementById('setSubTokInfo').innerHTML=subTokenStatus(d.sub_token_created,d.sub_token_days_left,d.sub_token_rotate_enabled,d.sub_token_ttl_days);
     document.getElementById('setUserCur').textContent=d.username||'admin';
     // 第四批⑦：自定义访问路径回显（未配置显示跟随当前访问地址）
     document.getElementById('setBasePathCur').textContent=d.base_path||'（未配置，跟随当前访问地址）';
@@ -6160,6 +6251,7 @@ document.addEventListener('click', async e=>{
   else if(act==='add-user')addGlobalUser();
   else if(act==='rotate-user')rotateUser();
   else if(act==='rotate-sub')rotateSub();
+  else if(act==='save-sub-token')saveSubTokenSettings();
   else if(act==='toggle-sub'){
     // CUE §4：订阅链接与二维码按需揭示/遮挡；复制不受影响（复制按钮读 data-url 完整链接）
     const block=el.closest('.subBlock');
@@ -6615,7 +6707,9 @@ class Handler(BaseHTTPRequestHandler):
                                          "username": _uname, "base_path": get_panel_base_path(),
                                          "sub_token_prefix": _sub_prefix,
                                          "sub_token_created": _tok_info["created"],
-                                         "sub_token_days_left": _tok_info["days_left"]})
+                                         "sub_token_days_left": _tok_info["days_left"],
+                                         "sub_token_rotate_enabled": _tok_info["rotate_enabled"],
+                                         "sub_token_ttl_days": _tok_info["ttl_days"]})
 
         if self.path == "/api/settings/base_path":
             b = self.body_json()
@@ -6646,6 +6740,20 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = set_bbr(b["enabled"])
             audit_log("settings-bbr", f"BBR {'开' if b['enabled'] else '关'} ok={ok}: {msg[:80]}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/settings/sub_token":
+            # 订阅 token 轮换开关 + 有效期天数：只传的字段才改（缺字段 = 不动该项）；
+            # ttl_days 须为 1~3650 的整数，rotate_enabled 须为 bool
+            b = self.body_json()
+            with _CONFIG_LOCK:
+                ok, msg = set_sub_token_settings(b.get("rotate_enabled"), b.get("ttl_days"))
+            audit_log("settings-sub-token", f"轮换开关/有效期 ok={ok}: {msg[:80]}", ip)
+            _tok_info = sub_token_info()
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg,
+                                                        "sub_token_rotate_enabled": _tok_info["rotate_enabled"],
+                                                        "sub_token_ttl_days": _tok_info["ttl_days"],
+                                                        "sub_token_created": _tok_info["created"],
+                                                        "sub_token_days_left": _tok_info["days_left"]})
 
         if self.path == "/api/cert/update":
             b = self.body_json()
@@ -6714,6 +6822,8 @@ class Handler(BaseHTTPRequestHandler):
                                          # P1-6：新 token 的创建时间与剩余天数
                                          "sub_token_created": _tok_info["created"],
                                          "sub_token_days_left": _tok_info["days_left"],
+                                         "sub_token_rotate_enabled": _tok_info["rotate_enabled"],
+                                         "sub_token_ttl_days": _tok_info["ttl_days"],
                                          "message": "订阅 token 已重置，旧订阅链接立即失效，请重新复制新链接。"})
 
         if self.path == "/api/relay/add":
