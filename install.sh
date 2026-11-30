@@ -109,11 +109,23 @@ if [[ -f "${INSTALL_HOME}/.first-run" ]]; then
 fi
 
 main_menu() {
-    # #44: 菜单头部显示当前版本（.version 第一列为 commit sha）
-    local cur_ver="未知"
-    if [[ -f "${INSTALL_HOME}/.version" ]]; then
-        cur_ver="$(awk '{print $1}' "${INSTALL_HOME}/.version" 2>/dev/null | cut -c1-12)"
+    # 版本显示：优先读仓库 VERSION 文件（语义版本，如 1.0.0），再拼 commit sha；
+    # VERSION 缺失时退回 .version 的 sha；两者都没有才显示“未知”。
+    # （只靠 .version 的 sha 时，GitHub API 取不到 sha 就会写 unknown，老机器也根本没有 .version。）
+    local cur_ver="未知" _sha=""
+    if [[ -f "${INSTALL_HOME}/VERSION" ]]; then
+        cur_ver="$(head -n 1 "${INSTALL_HOME}/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
         [[ -n "${cur_ver}" ]] || cur_ver="未知"
+    fi
+    if [[ -f "${INSTALL_HOME}/.version" ]]; then
+        _sha="$(awk '{print $1}' "${INSTALL_HOME}/.version" 2>/dev/null | cut -c1-7)"
+        if [[ -n "${_sha}" && "${_sha}" != "unknown" ]]; then
+            if [[ "${cur_ver}" != "未知" ]]; then
+                cur_ver="${cur_ver} (${_sha})"
+            else
+                cur_ver="${_sha}"
+            fi
+        fi
     fi
     while true; do
         local sb_st="未运行" panel_st="未启用"

@@ -285,6 +285,8 @@ update_lgw_box_suite() {
     cp -rf "${tmp_d}/modules/"*.sh "${VA_DIR}/modules/"
     cp -f "${tmp_d}/panel/server.py" "${PANEL_DIR}/server.py"
     [[ -f "${tmp_d}/documents/sing-box.json" ]] && cp -f "${tmp_d}/documents/sing-box.json" "${VA_DIR}/documents/sing-box.json"
+    # 版本号：把仓库 VERSION 文件也拷过来，菜单优先用它显示（不依赖 GitHub API 取 sha）
+    [[ -f "${tmp_d}/VERSION" ]] && cp -f "${tmp_d}/VERSION" "${VA_DIR}/VERSION"
     chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py"
     ln -sf "${VA_DIR}/install.sh" /usr/bin/lgw
     # #44: 写新版本（commit sha + 时间）
