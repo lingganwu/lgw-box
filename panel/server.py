@@ -156,6 +156,10 @@ def _strip_proto_suffix(name: str, suffix: str) -> str:
     if suffix and n.endswith("-" + suffix):
         stripped = n[: -len(suffix) - 1]
         return stripped if stripped else n
+    # M3 兼容：旧 CLI 写的无下划线后缀 -Shadowsocks2022 也要能剥掉（新后缀统一 Shadowsocks_2022）
+    if suffix == "Shadowsocks_2022" and n.endswith("-Shadowsocks2022"):
+        stripped = n[: -len("Shadowsocks2022") - 1]
+        return stripped if stripped else n
     return n
 
 
@@ -164,7 +168,7 @@ class ReusableHTTPSServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
     MAX_CONCURRENT = 20  # 最多同时处理 20 个请求，超出的在 accept 循环排队
-    TLS_HANDSHAKE_TIMEOUT = 10  # 每连接 TLS 握手超时（秒）；超时只关这一个连接
+    TLS_HANDSHAKE_TIMEOUT = 5  # 每连接 TLS 握手超时（秒）；超时只关这一个连接（L6：10s 时 25 个裸连接会拖慢合法请求，降到 5s）
     tls_context = None  # HTTPS 时由 main() 填入；为 None 则走明文 HTTP
 
     def __init__(self, *args, **kwargs):
@@ -296,10 +300,7 @@ def generate_self_signed_cert():
     )
     os.chmod(CERT_FILE, 0o644)
     os.chmod(KEY_FILE, 0o600)
-    CERT_META_FILE.write_text(
-        json.dumps({"mode": "self-signed", "source": "内置 ECDSA 自签名证书（免域名安全加密模式）"}, ensure_ascii=False),
-        encoding="utf-8",
-    )
+    _atomic_write_json(CERT_META_FILE, {"mode": "self-signed", "source": "内置 ECDSA 自签名证书（免域名安全加密模式）"})
 
 
 def inspect_cert_info() -> dict:
@@ -404,29 +405,29 @@ def _apply_cert_to_nodes(filenames: list, cert_path: str, key_path: str) -> str:
                 skipped.append(f"{name}（无适用 TLS 入站）")
                 continue
             backups[target] = target.read_bytes()
-            target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _atomic_write_json(target, doc)
             changed.append(name)
         if not changed:
             return "节点未改：" + "；".join(skipped)
         ok, msg = merge_and_validate()
         if not ok:
             for bf, raw in backups.items():
-                bf.write_bytes(raw)
+                _atomic_write(bf, raw)
             return f"节点应用失败，已回滚：{msg}"
-        ok_s, err_s = control_singbox("restart")
+        ok_s, err_s = _restart_singbox_verified()
         if not ok_s:
             for bf, raw in backups.items():
-                bf.write_bytes(raw)
+                _atomic_write(bf, raw)
             merge_and_validate()
-            control_singbox("restart")
-            return f"节点配置已回滚：重启失败（{err_s}），节点仍用旧证书"
+            _ok_r, _err_r = _restart_singbox_verified()
+            return f"节点配置已回滚：重启失败（{err_s}），节点仍用旧证书" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
         parts = [f"已同步应用到 {len(changed)} 个节点（SNI 改为 {domain}）"]
         if skipped:
             parts.append("跳过：" + "；".join(skipped))
         return "；".join(parts)
     except Exception as exc:
         for bf, raw in backups.items():
-            bf.write_bytes(raw)
+            _atomic_write(bf, raw)
         return f"节点应用异常，已回滚：{exc}"
 
 
@@ -456,8 +457,8 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
             k_pem = (payload.get("key_pem") or "").strip()
             if "BEGIN CERTIFICATE" not in c_pem or "PRIVATE KEY" not in k_pem:
                 return False, "PEM 内容不完整（需包含 BEGIN CERTIFICATE 与 PRIVATE KEY）"
-            tc.write_text(c_pem + "\n", encoding="utf-8")
-            tk.write_text(k_pem + "\n", encoding="utf-8")
+            _atomic_write(tc, (c_pem + "\n").encode("utf-8"))
+            _atomic_write(tk, (k_pem + "\n").encode("utf-8"))
             label = "网页上传自定义 PEM 证书"
             cert_src, key_src = str(CERT_FILE), str(KEY_FILE)  # PEM 方式证书只存在于面板副本
         else:
@@ -477,7 +478,7 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
         shutil.copy2(tk, KEY_FILE)
         os.chmod(CERT_FILE, 0o644)
         os.chmod(KEY_FILE, 0o600)
-        CERT_META_FILE.write_text(json.dumps({"mode": mode, "source": label}, ensure_ascii=False), encoding="utf-8")
+        _atomic_write_json(CERT_META_FILE, {"mode": mode, "source": label})
 
     # 不再热加载：对正在服务的 SSLContext 调 load_cert_chain 会卡死 accept
     # 循环（2026-11-30 老板实测：进程活着、端口监听、无报错，就是不接新连接）。
@@ -1032,6 +1033,8 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
             "salt": salt,
             "password_hash": pbkdf2_hash(raw_pwd, salt),
             "secret_key": secrets.token_hex(32),
+            # 锁定 #1：会话吊销纪元，初始 0；logout/改密码时 +1 使旧 token 立即失效
+            "session_epoch": 0,
             "port": effective_port,
             "use_https": saved_https if use_https is None else bool(use_https),
         }
@@ -1047,8 +1050,7 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
             for _k, _v in _old_auth.items():
                 if _k not in auth_obj:
                     auth_obj[_k] = _v
-        AUTH_FILE.write_text(json.dumps(auth_obj, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
+        _save_auth(auth_obj)
         _scheme = "https" if auth_obj["use_https"] else "http"
         print("=" * 64)
         print(" [lgw-box Web Panel] 管理员登录凭证已生成（请立即复制保存）")
@@ -1070,8 +1072,7 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
                 _auth["use_https"] = bool(use_https)
             if port is not None:
                 _auth["port"] = int(port)
-            AUTH_FILE.write_text(json.dumps(_auth, indent=2), encoding="utf-8")
-            os.chmod(AUTH_FILE, 0o600)
+            _save_auth(_auth)
             _scheme = "https" if _auth.get("use_https", True) else "http"
             _what = []
             if use_https is not None:
@@ -1093,10 +1094,7 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
                     shutil.copy2(c, CERT_FILE)
                     shutil.copy2(keys[c.stem], KEY_FILE)
                     os.chmod(KEY_FILE, 0o600)
-                    CERT_META_FILE.write_text(
-                        json.dumps({"mode": "auto-tls", "source": f"自动复用域名证书 ({c.name})"}, ensure_ascii=False),
-                        encoding="utf-8",
-                    )
+                    _atomic_write_json(CERT_META_FILE, {"mode": "auto-tls", "source": f"自动复用域名证书 ({c.name})"})
                     reused = True
                     break
         if not reused:
@@ -1105,6 +1103,36 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
 
 def load_auth() -> dict:
     return json.loads(AUTH_FILE.read_text(encoding="utf-8"))
+
+
+def _save_auth(auth: dict) -> None:
+    """写 auth.json：原子写（同目录临时文件 + os.replace）+ 0600。
+    所有 auth.json 写盘都走这里，避免并发写互相覆盖、避免半截文件；
+    凭据文件只允许属主读（Cue-3）。读-改-写序列的调用方须在外层持 _CONFIG_LOCK。"""
+    tmp = AUTH_FILE.with_suffix(".tmp")
+    tmp.write_text(json.dumps(auth, indent=2), encoding="utf-8")
+    os.chmod(tmp, 0o600)
+    os.replace(tmp, AUTH_FILE)
+
+
+def _atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
+    """原子写文件：同目录临时文件（pid+随机串，防并发互盖）+ os.replace + chmod。
+    锁定 #2：所有配置写盘（分片、元数据、中继、证书、服务文件、二进制）都走这里，
+    不直接覆盖原文件；默认 0600（配置里含私钥/密码等凭据），服务文件等传 0o644。
+    临时文件用 os.open(O_CREAT, 0600) 建（Cue-3：umask 022 下也不让同机其他用户
+    在 chmod 之前读到凭据），落盘后再按 mode chmod。"""
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, data)
+    finally:
+        os.close(fd)
+    os.chmod(tmp, mode)
+    os.replace(tmp, path)
+
+
+def _atomic_write_json(path: Path, obj, mode: int = 0o600) -> None:
+    _atomic_write(path, (json.dumps(obj, indent=2, ensure_ascii=False) + "\n").encode("utf-8"), mode)
 
 
 def get_panel_base_path() -> str:
@@ -1143,8 +1171,7 @@ def set_panel_base_path(value: str) -> tuple[bool, str]:
         return False, f"读取鉴权配置失败：{exc}"
     auth["base_path"] = norm
     try:
-        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
+        _save_auth(auth)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
     if not norm:
@@ -1160,8 +1187,7 @@ def set_panel_mode(use_https: bool) -> tuple[bool, str]:
         return False, f"读取鉴权配置失败：{exc}"
     auth["use_https"] = bool(use_https)
     try:
-        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
+        _save_auth(auth)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
 
@@ -1234,11 +1260,13 @@ def change_admin_password(old_password: str, new_password: str, new_username: st
     auth["salt"] = secrets.token_hex(16)
     auth["password_hash"] = pbkdf2_hash(new_password, auth["salt"])
     auth["secret_key"] = secrets.token_hex(32)
+    # 锁定 #1：改密码复用同一套 session_epoch 吊销机制（epoch+1，旧 token 立即失效）；
+    # secret_key 轮换保留——它还负责 clash_api secret 同步，不是第二套会话吊销机制。
+    auth["session_epoch"] = int(auth.get("session_epoch", 0)) + 1
     if _new_user:
         auth["username"] = _new_user
     try:
-        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
+        _save_auth(auth)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
     # 同步 clash_api secret（CUE §1）：secret_key 轮换后，基础配置里的 clash_api secret
@@ -1274,7 +1302,7 @@ def _sync_clash_secret_after_password_change(new_secret: str) -> str:
         exp = doc.setdefault("experimental", {})
         clash = exp.setdefault("clash_api", {})
         clash["secret"] = new_secret
-        base_f.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+        _atomic_write_json(base_f, doc)
     except Exception as exc:
         return f"；流量同步失败（写基础配置失败：{exc}），请手动点「重启服务」"
     sb = find_sb_bin()
@@ -1283,21 +1311,21 @@ def _sync_clash_secret_after_password_change(new_secret: str) -> str:
     ok, m = merge_and_validate()
     if not ok:
         try:
-            base_f.write_bytes(old_raw)
+            _atomic_write(base_f, old_raw)
         except Exception:
             pass
         return f"；流量同步失败（配置合并失败，已还原：{m}），请手动点「重启服务」"
     if not is_singbox_active():
         return "；流量统计已同步到配置（sing-box 当前未运行，下次启动即生效）"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
         try:
-            base_f.write_bytes(old_raw)
+            _atomic_write(base_f, old_raw)
         except Exception:
             pass
         merge_and_validate()
-        control_singbox("restart")
-        return f"；流量同步失败（sing-box 重启失败，已还原：{err_s}），请手动点「重启服务」"
+        _ok_r, _err_r = _restart_singbox_verified()
+        return f"；流量同步失败（sing-box 重启失败，已还原：{err_s}），请手动点「重启服务」" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
     return "；流量统计已同步（sing-box 已重建重启）"
 
 
@@ -1413,7 +1441,7 @@ def _rewrite_service_port(port: int) -> str:
             txt = svc.read_text(encoding="utf-8")
             new_txt, n = re.subn(r"(--port\s+)\d+", r"\g<1>" + str(port), txt)
             if n:
-                svc.write_text(new_txt, encoding="utf-8")
+                _atomic_write(svc, new_txt.encode("utf-8"), 0o644)
                 subprocess.run(["systemctl", "daemon-reload"],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
                 notes.append("systemd 单元已同步")
@@ -1427,7 +1455,7 @@ def _rewrite_service_port(port: int) -> str:
             txt = rc.read_text(encoding="utf-8")
             new_txt, n = re.subn(r"(--port\s+)\d+", r"\g<1>" + str(port), txt)
             if n:
-                rc.write_text(new_txt, encoding="utf-8")
+                _atomic_write(rc, new_txt.encode("utf-8"), 0o644)
                 notes.append("OpenRC 脚本已同步")
         except Exception as exc:
             return f"改写 OpenRC 脚本失败：{exc}"
@@ -1472,8 +1500,7 @@ def set_panel_port(port) -> tuple[bool, str]:
         return False, f"端口 {port} 已被节点占用（分片配置），请换一个端口"
     auth["port"] = port
     try:
-        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
+        _save_auth(auth)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
     scheme = "https" if auth.get("use_https", True) else "http"
@@ -1534,22 +1561,27 @@ def set_bbr(enabled: bool) -> tuple[bool, str]:
     return True, f"BBR 已关闭，当前拥塞控制：{cur or 'cubic'}（已恢复 cubic）"
 
 
-def sign_session(username: str, secret: str) -> str:
+def sign_session(username: str, secret: str, epoch: int = 0) -> str:
+    """会话 token：username|exp|epoch|sig。epoch 绑定签发时的 session_epoch（锁定 #1），
+    logout/改密码时 epoch+1，旧 token 立即失效。升级前签发的旧格式 token（无 epoch 段）
+    校验失败，用户只需重新登录一次。"""
     exp = int(time.time()) + SESSION_TTL
-    msg = f"{username}|{exp}"
+    msg = f"{username}|{exp}|{int(epoch)}"
     sig = hmac.new(secret.encode(), msg.encode(), hashlib.sha256).hexdigest()
     return base64.urlsafe_b64encode(f"{msg}|{sig}".encode()).decode()
 
 
-def verify_session(token: str, secret: str) -> bool:
+def verify_session(token: str, secret: str, epoch: int = 0) -> bool:
     if not token:
         return False
     try:
         raw = base64.urlsafe_b64decode(token.encode()).decode()
-        username, exp_s, sig = raw.split("|", 2)
+        username, exp_s, epoch_s, sig = raw.split("|", 3)
+        if int(epoch_s) != int(epoch):
+            return False
         if int(exp_s) < int(time.time()):
             return False
-        exp_sig = hmac.new(secret.encode(), f"{username}|{exp_s}".encode(), hashlib.sha256).hexdigest()
+        exp_sig = hmac.new(secret.encode(), f"{username}|{exp_s}|{epoch_s}".encode(), hashlib.sha256).hexdigest()
         return hmac.compare_digest(sig, exp_sig)
     except Exception:
         return False
@@ -1584,43 +1616,69 @@ def ensure_singbox_installed() -> tuple[bool, str]:
         SB_DIR.mkdir(parents=True, exist_ok=True)
         req = urllib.request.Request("https://api.github.com/repos/SagerNet/sing-box/releases/latest", headers={"User-Agent": "lgw-box-Panel"})
         with urllib.request.urlopen(req, timeout=12) as resp:
-            tag = json.loads(resp.read().decode("utf-8"))["tag_name"]
+            rel = json.loads(resp.read().decode("utf-8"))
+        tag = rel["tag_name"]
         url = f"https://github.com/SagerNet/sing-box/releases/download/{tag}/sing-box-{tag.lstrip('v')}-{arch}.tar.gz"
+        _sb_warn = None
 
         with tempfile.TemporaryDirectory() as tmpd:
             tgz = Path(tmpd) / "sb.tar.gz"
-            # 下载并校验 SHA256（#1）：对照官方 release 的 checksums.txt，校验不过拒绝安装
             req_bin = urllib.request.Request(url, headers={"User-Agent": "lgw-box-Panel"})
             with urllib.request.urlopen(req_bin, timeout=30) as resp:
                 data = resp.read()
+            # 包大小校验：过小/过大都拒绝（非正常 tarball）
+            if len(data) < 1024 * 1024 or len(data) > 200 * 1024 * 1024:
+                return False, f"sing-box 安装包大小异常（{len(data)} 字节），已拒绝安装"
             tgz.write_bytes(data)
             fname = f"sing-box-{tag.lstrip('v')}-{arch}.tar.gz"
-            chk_url = f"https://github.com/SagerNet/sing-box/releases/download/{tag}/checksums.txt"
-            try:
-                req_chk = urllib.request.Request(chk_url, headers={"User-Agent": "lgw-box-Panel"})
-                with urllib.request.urlopen(req_chk, timeout=15) as resp:
-                    checksums = resp.read().decode("utf-8", errors="ignore")
-            except Exception as exc:
-                return False, f"下载 sing-box 校验文件失败，拒绝安装未校验的二进制: {exc}"
-            want = None
-            for ln in checksums.splitlines():
-                parts = ln.split()
-                if len(parts) >= 2 and parts[-1].strip().lstrip("*") == fname:
-                    want = parts[0].strip().lower()
+            # H1（副总监）：官方 release 不再发 checksums.txt（404），硬编码它等于新机
+            # 100% 装不上。照抄 shell（02_singbox.sh:47-73）：从 release assets 里按
+            # checksum|sha256 正则找校验文件；找到了就校验（对不上硬失败），找不到/
+            # 下载失败/无本架构记录就警告后继续安装；始终保留 HTTPS + 包大小 + ELF 头校验。
+            sum_name = None
+            for a in (rel.get("assets") or []):
+                nm = (a or {}).get("name") or ""
+                if re.search(r"checksum|sha256", nm, re.I):
+                    sum_name = nm
                     break
-            if not want:
-                return False, f"官方 checksums.txt 中没有 {fname} 的记录，拒绝安装未校验的二进制"
-            got = hashlib.sha256(data).hexdigest()
-            if not hmac.compare_digest(got, want):
-                return False, "sing-box 安装包 SHA256 校验失败，已拒绝安装"
+            if sum_name:
+                try:
+                    req_chk = urllib.request.Request(
+                        f"https://github.com/SagerNet/sing-box/releases/download/{tag}/{sum_name}",
+                        headers={"User-Agent": "lgw-box-Panel"})
+                    with urllib.request.urlopen(req_chk, timeout=15) as resp:
+                        checksums = resp.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    _sb_warn = "未获取到官方校验文件，跳过 SHA256 校验"
+                else:
+                    want = None
+                    for ln in checksums.splitlines():
+                        parts = ln.split()
+                        if len(parts) >= 2 and parts[-1].strip().lstrip("*") == fname:
+                            want = parts[0].strip().lower()
+                            break
+                    if want:
+                        got = hashlib.sha256(data).hexdigest()
+                        if not hmac.compare_digest(got, want):
+                            return False, "sing-box 安装包 SHA256 校验失败，已拒绝安装"
+                    else:
+                        _sb_warn = "校验文件中没有本架构的记录，跳过 SHA256 校验"
+            else:
+                _sb_warn = "该 release 未提供校验文件，跳过 SHA256 校验"
+            bin_data = None
             with tarfile.open(tgz, "r:gz") as tf:
                 for m in tf.getmembers():
                     if m.name.endswith("/sing-box") and m.isfile():
                         fobj = tf.extractfile(m)
                         if fobj:
-                            SB_BIN.write_bytes(fobj.read())
-                            os.chmod(SB_BIN, 0o755)
+                            bin_data = fobj.read()
                             break
+            if not bin_data:
+                return False, "解压 sing-box 二进制失败"
+            # ELF 头校验：必须是 ELF 可执行文件
+            if not bin_data.startswith(b"\x7fELF"):
+                return False, "sing-box 二进制不是 ELF 可执行文件，已拒绝安装"
+            _atomic_write(SB_BIN, bin_data, 0o755)
 
         if not SB_BIN.is_file():
             return False, "解压 sing-box 二进制失败"
@@ -1628,30 +1686,27 @@ def ensure_singbox_installed() -> tuple[bool, str]:
         if shutil.which("systemctl"):
             svc = Path("/etc/systemd/system/sing-box.service")
             if not svc.is_file():
-                svc.write_text(
+                _atomic_write(svc, (
                     "[Unit]\nDescription=sing-box service\nAfter=network.target nss-lookup.target\n\n"
                     "[Service]\nUser=root\nWorkingDirectory=/root\n"
                     "CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH\n"
                     "AmbientCapabilities=CAP_NET_ADMIN CAP_NET_BIND_SERVICE CAP_DAC_READ_SEARCH\n"
                     f"ExecStart={SB_BIN} run -c {SB_RUNTIME_JSON}\n"
                     "Restart=on-failure\nRestartSec=3\nLimitNOFILE=infinity\n\n"
-                    "[Install]\nWantedBy=multi-user.target\n",
-                    encoding="utf-8",
-                )
+                    "[Install]\nWantedBy=multi-user.target\n"
+                ).encode("utf-8"), 0o644)
                 subprocess.run(["systemctl", "daemon-reload"], check=False)
                 subprocess.run(["systemctl", "enable", "sing-box.service"], check=False)
         elif Path("/etc/alpine-release").is_file():
             init_p = Path("/etc/init.d/sing-box")
-            init_p.write_text(
+            _atomic_write(init_p, (
                 "#!/sbin/openrc-run\ndescription=\"sing-box\"\n"
                 f"command=\"{SB_BIN}\"\ncommand_args=\"run -c {SB_RUNTIME_JSON}\"\n"
-                "command_background=true\npidfile=\"/var/run/sing-box.pid\"\n",
-                encoding="utf-8",
-            )
-            os.chmod(init_p, 0o755)
+                "command_background=true\npidfile=\"/var/run/sing-box.pid\"\n"
+            ).encode("utf-8"), 0o755)
             subprocess.run(["rc-update", "add", "sing-box", "default"], check=False)
 
-        return True, str(SB_BIN)
+        return True, (str(SB_BIN) + "\n注意：sing-box " + _sb_warn + "（二进制未做 SHA256 校验）") if _sb_warn else str(SB_BIN)
     except Exception as exc:
         return False, f"自动下载安装 sing-box 失败: {exc}"
 
@@ -1666,6 +1721,21 @@ def control_singbox(action: str) -> tuple[bool, str]:
     return False, "未找到服务管理器"
 
 
+def _restart_singbox_verified(timeout: float = 5.0) -> tuple[bool, str]:
+    """重启 sing-box 并验证服务真的起来了（锁定 #2）：只看 systemctl restart 返回 0 不够，
+    配置过了 check 也可能在启动时失败（端口被占等）。重启后轮询 is_singbox_active()，
+    超时仍未 active 视为重启失败，调用方走回滚。回滚重启也用它验证。"""
+    ok, err = control_singbox("restart")
+    if not ok:
+        return False, err
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        if is_singbox_active():
+            return True, ""
+        time.sleep(0.5)
+    return False, "sing-box 重启命令已返回，但服务未进入 active 状态（可能启动失败，请执行 systemctl status sing-box 查看）"
+
+
 def is_singbox_active() -> bool:
     if shutil.which("systemctl"):
         r = subprocess.run(["systemctl", "is-active", "sing-box"], capture_output=True, text=True, timeout=4)
@@ -1675,18 +1745,25 @@ def is_singbox_active() -> bool:
 
 
 # SRS 远程规则集（F4）：与 documents/sing-box.json 模板同名同源（MetaCubeX .srs）
+def _github_url(u: str) -> str:
+    """L1：与 CLI github_url()（01_env.sh:139）一致——默认直连 raw.githubusercontent.com，
+    仅当环境变量 GH_PROXY/GH_MIRROR 设置时才加代理前缀；不再硬编码 gh-proxy.com。"""
+    proxy = (os.environ.get("GH_PROXY") or os.environ.get("GH_MIRROR") or "").rstrip("/")
+    return f"{proxy}/{u}" if proxy else u
+
+
 SRS_RULE_SETS = [
     {"tag": "geosite-cn", "type": "remote", "format": "binary",
-     "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
+     "url": _github_url("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs"),
      "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geosite-geolocation-!cn", "type": "remote", "format": "binary",
-     "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs",
+     "url": _github_url("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs"),
      "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geoip-cn", "type": "remote", "format": "binary",
-     "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
+     "url": _github_url("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs"),
      "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geoip-private", "type": "remote", "format": "binary",
-     "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
+     "url": _github_url("https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs"),
      "http_client": "direct-client", "update_interval": "1d"},
 ]
 
@@ -1739,6 +1816,10 @@ def _ensure_base_sections(doc: dict):
             if "download_detour" in r:
                 del r["download_detour"]
             r.setdefault("http_client", "direct-client")
+            # L1 迁移：旧硬编码 gh-proxy.com 前缀改走 _github_url()（默认直连；配了 GH_PROXY 则用配置的代理）
+            _u = r.get("url") or ""
+            if _u.startswith("https://gh-proxy.com/"):
+                r["url"] = _github_url(_u[len("https://gh-proxy.com/"):])
     have = {r.get("tag") for r in rs if isinstance(r, dict)}
     for s in SRS_RULE_SETS:
         if s["tag"] not in have:
@@ -1748,6 +1829,12 @@ def _ensure_base_sections(doc: dict):
         rules.insert(0, {"action": "sniff", "timeout": "1s"})
     if not any(isinstance(r, dict) and r.get("protocol") == "dns" and r.get("action") == "hijack-dns" for r in rules):
         rules.insert(1, {"protocol": "dns", "action": "hijack-dns"})
+    # M1：补 CLI 已有的两条防滥用规则（25 端口 reject、私有 IP reject），幂等 upsert；
+    # 放在 geoip/geosite 直连规则之前，保证先拦后放（sing-box 按顺序匹配）。
+    if not any(isinstance(r, dict) and r.get("port") == 25 and r.get("action") == "reject" for r in rules):
+        rules.append({"port": 25, "action": "reject"})
+    if not any(isinstance(r, dict) and r.get("ip_is_private") is True and r.get("action") == "reject" for r in rules):
+        rules.append({"ip_is_private": True, "action": "reject"})
     for rs_tag in ("geosite-cn", "geoip-cn", "geoip-private", "geosite-geolocation-!cn"):
         if not any(isinstance(r, dict) and r.get("rule_set") == rs_tag for r in rules):
             rules.append({"rule_set": rs_tag, "outbound": "direct"})
@@ -1777,7 +1864,7 @@ def ensure_base_fragment():
         }
     _ensure_base_sections(doc)
     _sync_relay_rules_to_doc(doc)
-    base_f.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    _atomic_write_json(base_f, doc)
 
 
 def merge_and_validate() -> tuple[bool, str]:
@@ -2295,27 +2382,29 @@ def qr_svg(data) -> str:
 
 # ==================== 订阅分发（F1）====================
 def get_or_create_sub_token() -> str:
-    """订阅 token：32 字节 hex，存 auth.json；首次调用时生成。"""
-    try:
-        auth = load_auth()
-    except Exception:
-        return ""
-    tok = auth.get("sub_token", "")
-    if not (isinstance(tok, str) and len(tok) == 64 and all(c in "0123456789abcdef" for c in tok)):
-        tok = secrets.token_hex(32)
-        auth["sub_token"] = tok
-        AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-        os.chmod(AUTH_FILE, 0o600)
-    return tok
+    """订阅 token：32 字节 hex，存 auth.json；首次调用时生成。
+    锁定 #2：生成是 auth.json 读-改-写，内部持 _CONFIG_LOCK（RLock，调用方已持锁时可重入）。"""
+    with _CONFIG_LOCK:
+        try:
+            auth = load_auth()
+        except Exception:
+            return ""
+        tok = auth.get("sub_token", "")
+        if not (isinstance(tok, str) and len(tok) == 64 and all(c in "0123456789abcdef" for c in tok)):
+            tok = secrets.token_hex(32)
+            auth["sub_token"] = tok
+            _save_auth(auth)
+        return tok
 
 
 def rotate_sub_token() -> str:
-    auth = load_auth()
-    tok = secrets.token_hex(32)
-    auth["sub_token"] = tok
-    AUTH_FILE.write_text(json.dumps(auth, indent=2), encoding="utf-8")
-    os.chmod(AUTH_FILE, 0o600)
-    return tok
+    # 锁定 #2：内部持锁（RLock，handler 已持锁时可重入），读-改-写不被并发改密码等操作打断
+    with _CONFIG_LOCK:
+        auth = load_auth()
+        tok = secrets.token_hex(32)
+        auth["sub_token"] = tok
+        _save_auth(auth)
+        return tok
 
 
 def sub_urls(token: str) -> dict:
@@ -2324,6 +2413,17 @@ def sub_urls(token: str) -> dict:
         "mihomo": f"/sub/{token}?format=mihomo",
         "plain": f"/sub/{token}",
     }
+
+
+def _ss_client_password(inbound: dict, user: dict) -> str:
+    """H2（副总监）：多用户 SS-2022 客户端密码须是 <serverPSK>:<userPSK>（sing-box 1.14 要求）。
+    分片顶层 password 是服务端 PSK，users[].password 是用户密钥；仅当两者都存在且不等
+    时才拼。单用户（首用户密码=服务端 PSK）或无顶层 PSK 时原样返回用户密钥。"""
+    srv = (inbound.get("password") or "").strip()
+    usr = (user.get("password") or "").strip()
+    if srv and usr and srv != usr:
+        return f"{srv}:{usr}"
+    return usr
 
 
 def _client_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
@@ -2350,7 +2450,8 @@ def _client_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
                          "utls": {"enabled": True, "fingerprint": "chrome"},
                          "reality": {"enabled": True, "public_key": pbk, "short_id": sid}}
         else:
-            ob["tls"] = {"enabled": True, "server_name": sni, "insecure": is_self,
+            # 锁定 #3：订阅里不再写 insecure（默认值校验开启；自签场景用户在客户端自行信任证书）
+            ob["tls"] = {"enabled": True, "server_name": sni,
                          "utls": {"enabled": True, "fingerprint": "chrome"}}
         net = (ib.get("transport") or {}).get("type", "tcp")
         if net == "ws":
@@ -2361,24 +2462,24 @@ def _client_outbound(ib: dict, user: dict, public_ip: str) -> dict | None:
         return {"type": "hysteria2", "tag": tag, "server": host, "server_port": port,
                 "password": user.get("password", ""),
                 "tls": {"enabled": True, "server_name": sni or "www.bing.com",
-                        "insecure": is_self, "alpn": ["h3"]}}
+                        "alpn": ["h3"]}}
     if proto == "tuic":
         return {"type": "tuic", "tag": tag, "server": host, "server_port": port,
                 "uuid": user.get("uuid", ""), "password": user.get("password", ""),
                 "congestion_control": ib.get("congestion_control", "bbr"),
-                "tls": {"enabled": True, "server_name": sni, "insecure": is_self, "alpn": ["h3"]}}
+                "tls": {"enabled": True, "server_name": sni, "alpn": ["h3"]}}
     if proto == "trojan":
         return {"type": "trojan", "tag": tag, "server": host, "server_port": port,
                 "password": user.get("password", ""),
-                "tls": {"enabled": True, "server_name": sni, "insecure": is_self,
+                "tls": {"enabled": True, "server_name": sni,
                         "utls": {"enabled": True, "fingerprint": "chrome"}}}
     if proto == "anytls":
         return {"type": "anytls", "tag": tag, "server": host, "server_port": port,
                 "password": user.get("password", ""),
-                "tls": {"enabled": True, "server_name": sni, "insecure": is_self}}
+                "tls": {"enabled": True, "server_name": sni}}
     if proto == "shadowsocks":
         return {"type": "shadowsocks", "tag": tag, "server": host, "server_port": port,
-                "method": ib.get("method", SS2022_METHOD), "password": user.get("password", "")}
+                "method": ib.get("method", SS2022_METHOD), "password": _ss_client_password(ib, user)}
     return None
 
 
@@ -2451,7 +2552,8 @@ def _mihomo_yaml(nodes, public_ip: str) -> str:
         if proto == "vless":
             p = {"name": name, "type": "vless", "server": host, "port": port,
                  "uuid": u.get("uuid", ""), "tls": True, "servername": sni,
-                 "fingerprint": "chrome", "network": "tcp", "udp": True}
+                 # M7：mihomo 里 fingerprint 已改名 client-fingerprint，旧键会被忽略
+                 "client-fingerprint": "chrome", "network": "tcp", "udp": True}
             if u.get("flow"):
                 p["flow"] = u["flow"]
             if is_reality:
@@ -2463,7 +2565,7 @@ def _mihomo_yaml(nodes, public_ip: str) -> str:
         elif proto == "hysteria2":
             proxies.append({"name": name, "type": "hysteria2", "server": host, "port": port,
                             "password": u.get("password", ""), "sni": sni or "www.bing.com",
-                            "skip-cert-verify": bool(is_self), "alpn": ["h3"]})
+                            "alpn": ["h3"]})
         elif proto == "tuic":
             proxies.append({"name": name, "type": "tuic", "server": host, "port": port,
                             "uuid": u.get("uuid", ""), "password": u.get("password", ""),
@@ -2472,11 +2574,14 @@ def _mihomo_yaml(nodes, public_ip: str) -> str:
         elif proto == "trojan":
             proxies.append({"name": name, "type": "trojan", "server": host, "port": port,
                             "password": u.get("password", ""), "sni": sni,
-                            "skip-cert-verify": bool(is_self)})
+                            # M7：trojan 补 udp: true（mihomo 默认不转发 UDP，不写会丢 UDP 流量）
+                            "udp": True})
         elif proto == "shadowsocks":
             proxies.append({"name": name, "type": "ss", "server": host, "port": port,
                             "cipher": ib.get("method", SS2022_METHOD),
-                            "password": u.get("password", "")})
+                            # M7：ss 补 udp: true
+                            "udp": True,
+                            "password": _ss_client_password(ib, u)})
         elif proto == "anytls":
             skipped_anytls += 1
     if skipped_anytls:
@@ -2501,16 +2606,28 @@ def build_sub_content(fmt: str) -> tuple[str, str, bytes]:
     nodes = _collect_nodes()
     if fmt == "sing-box":
         outbounds = []
+        _seen_tags = set()
         for ib, u in nodes:
             ob = _client_outbound(ib, u, pub_ip)
             if ob:
+                # E4 后续（H3 修后才暴露）：同一入站多用户时 outbound tag 会重复，
+                # sing-box 1.14 直接 FATAL（duplicate outbound/endpoint tag）。重名时
+                # 用用户名后缀区分；单用户时 tag 不变，老订阅不受影响。
+                _t = ob["tag"]
+                if _t in _seen_tags:
+                    _uname = (u.get("name") or u.get("username") or "default")
+                    ob["tag"] = f"{_t}-{_uname}"
+                _seen_tags.add(ob["tag"])
                 outbounds.append(ob)
         tags = [o["tag"] for o in outbounds]
         cfg = {
             "log": {"level": "warn", "timestamp": True},
             "dns": {"servers": [
-                {"tag": "dns_remote", "address": "https://1.1.1.1/dns-query",
-                 "strategy": "prefer_ipv4", "detour": "auto"},
+                # H3：1.14 已移除旧版 DNS server 格式（address/strategy/detour 逐 server 写），
+                # 订阅出口漏改会导致 1.14 客户端 FATAL；改成新格式，strategy 放 dns 顶层，
+                # 去掉 detour:"auto"（urltest 当 DNS 出口本身也有成环风险）
+                {"tag": "dns_remote", "type": "https", "server": "1.1.1.1",
+                 "server_port": 443, "path": "/dns-query"},
                 {"tag": "local", "type": "local"},
             ], "final": "dns_remote", "strategy": "prefer_ipv4"},
             "inbounds": [{"type": "mixed", "tag": "mixed-in", "listen": "127.0.0.1", "listen_port": 1080}],
@@ -2519,7 +2636,8 @@ def build_sub_content(fmt: str) -> tuple[str, str, bytes]:
                 {"type": "urltest", "tag": "auto", "outbounds": tags,
                  "url": "https://www.gstatic.com/generate_204", "interval": "3m", "tolerance": 50},
             ],
-            "route": {"rules": [{"protocol": "dns", "action": "hijack-dns"}],
+            "route": {"default_domain_resolver": "dns_remote",
+                      "rules": [{"protocol": "dns", "action": "hijack-dns"}],
                       "final": "auto", "auto_detect_interface": True},
         }
         return ("application/json; charset=utf-8", "lgw-box-sing-box.json",
@@ -2972,8 +3090,8 @@ def _load_relays() -> dict:
 
 def _save_relays(doc: dict):
     PANEL_DIR.mkdir(parents=True, exist_ok=True)
-    RELAY_META_FILE.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.chmod(RELAY_META_FILE, 0o600)
+    # 锁定 #2：原子写（临时文件 + os.replace），不直接覆盖
+    _atomic_write_json(RELAY_META_FILE, doc)
 
 
 # ==================== 节点元数据（启用/流量上限/备注/到期）====================
@@ -2996,8 +3114,8 @@ def _load_node_meta() -> dict:
 
 def _save_node_meta(doc: dict):
     PANEL_DIR.mkdir(parents=True, exist_ok=True)
-    NODE_META_FILE.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
-    os.chmod(NODE_META_FILE, 0o600)
+    # 锁定 #2：原子写（临时文件 + os.replace），不直接覆盖
+    _atomic_write_json(NODE_META_FILE, doc)
 
 
 def _node_meta_for(fname: str, meta: dict | None = None) -> dict:
@@ -3036,7 +3154,7 @@ def _restart_after_merge() -> tuple[bool, str]:
     if not ok:
         return False, msg
     if _any_enabled_inbound():
-        ok_s, err_s = control_singbox("restart")
+        ok_s, err_s = _restart_singbox_verified()
         return (ok_s, "已合并并重启 sing-box" if ok_s else f"重启失败：{err_s}")
     control_singbox("stop")
     SB_RUNTIME_JSON.unlink(missing_ok=True)
@@ -3150,7 +3268,7 @@ def add_relay(payload: dict) -> tuple[bool, str]:
     if tag in relays or frag.is_file():
         return False, f"中继 [{tag}] 已存在，请换个名字或先删除旧中继"
     SB_FRAG_DIR.mkdir(parents=True, exist_ok=True)
-    frag.write_text(json.dumps({"outbounds": [_relay_outbound(rel)]}, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _atomic_write_json(frag, {"outbounds": [_relay_outbound(rel)]})
     relays[tag] = rel
     _save_relays(relays)
     ok, msg = merge_and_validate()
@@ -3159,14 +3277,14 @@ def add_relay(payload: dict) -> tuple[bool, str]:
         relays.pop(tag, None)
         _save_relays(relays)
         return False, f"配置预检失败，已回滚：{msg}"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
         frag.unlink(missing_ok=True)
         relays.pop(tag, None)
         _save_relays(relays)
         merge_and_validate()
-        control_singbox("restart")
-        return False, f"重启失败，已回滚：{err_s}"
+        _ok_r, _err_r = _restart_singbox_verified()
+        return False, f"重启失败，已回滚：{err_s}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
     return True, f"已添加中继 relay-{tag}（{proto} {server}:{port}），入站 [{inbound}] 的流量将经该中继出站。"
 
 
@@ -3184,19 +3302,19 @@ def delete_relay(payload: dict) -> tuple[bool, str]:
     ok, msg = merge_and_validate()
     if not ok:
         if bak is not None:
-            frag.write_bytes(bak)
+            _atomic_write(frag, bak)
         relays[tag] = rel
         _save_relays(relays)
         return False, f"配置预检失败，已回滚：{msg}"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
         if bak is not None:
-            frag.write_bytes(bak)
+            _atomic_write(frag, bak)
         relays[tag] = rel
         _save_relays(relays)
         merge_and_validate()
-        control_singbox("restart")
-        return False, f"重启失败，已回滚：{err_s}"
+        _ok_r, _err_r = _restart_singbox_verified()
+        return False, f"重启失败，已回滚：{err_s}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
     return True, f"已删除中继 relay-{tag}，入站 [{rel['inbound']}] 恢复直连。"
 
 
@@ -3216,13 +3334,13 @@ def toggle_relay(payload: dict) -> tuple[bool, str]:
         relays[tag]["enabled"] = old
         _save_relays(relays)
         return False, f"配置预检失败，已回滚：{msg}"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
         relays[tag]["enabled"] = old
         _save_relays(relays)
         merge_and_validate()
-        control_singbox("restart")
-        return False, f"重启失败，已回滚：{err_s}"
+        _ok_r, _err_r = _restart_singbox_verified()
+        return False, f"重启失败，已回滚：{err_s}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
     state = "启用" if enabled else "停用"
     note = "流量经中继出站" if enabled else "入站恢复直连"
     return True, f"中继 relay-{tag} 已{state}（{note}）。"
@@ -3341,23 +3459,23 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
         if not changed and not _meta_changed:
             return False, "没有有效的改动"
         if changed:
-            target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _atomic_write_json(target, doc)
     except Exception as exc:
-        target.write_bytes(bak)
+        _atomic_write(target, bak)
         return False, f"编辑异常，已回滚：{exc}"
     if not changed:
         # 只改了元数据：不合并、不重启
         return True, f"节点 [{tag}] 已更新：" + "；".join(_meta_changed) + "（未重启）。"
     ok, msg = merge_and_validate()
     if not ok:
-        target.write_bytes(bak)
+        _atomic_write(target, bak)
         return False, f"配置预检失败，已回滚：{msg}"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
-        target.write_bytes(bak)
+        _atomic_write(target, bak)
         merge_and_validate()
-        control_singbox("restart")
-        return False, f"重启失败，已回滚：{err_s}"
+        _ok_r, _err_r = _restart_singbox_verified()
+        return False, f"重启失败，已回滚：{err_s}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
     return True, f"节点 [{tag}] 已更新：" + "；".join(changed) + "，已平滑重启。"
 
 
@@ -3404,6 +3522,13 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
     ok_sb, sb_or_err = ensure_singbox_installed()
     if not ok_sb:
         return False, sb_or_err, {}
+    # H1：无校验文件时安装继续，但警告要带进部署结果（不要悄悄装个未校验的二进制）。
+    # 注意：ensure 成功时返回值是“路径 + \n注意：警告”；后面 3540 行把 sb_or_err 当二进制
+    # 路径调 generate reality-keypair，这里先把警告拆出来、把路径还原干净再往下走。
+    if "\n注意：" in sb_or_err:
+        sb_or_err, _sb_note = sb_or_err.split("\n注意：", 1)
+    else:
+        _sb_note = ""
 
     SB_FRAG_DIR.mkdir(parents=True, exist_ok=True)
     base_users = get_base_users()
@@ -3447,7 +3572,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                     "listen_port": port,
                     "tcp_fast_open": True,
                     "tcp_multi_path": True,
-                    "users": [{"name": f"{p}-Reality_Vision", "uuid": c, "flow": "xtls-rprx-vision"} for p, c in base_users],
+                    "users": [{"name": f"{p}-Reality_Vision", "uuid": _tuic_uuid(c), "flow": "xtls-rprx-vision"} for p, c in base_users],
                     "tls": {
                         "enabled": True,
                         "server_name": sni,
@@ -3455,13 +3580,13 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                             "enabled": True,
                             "handshake": {"server": sni, "server_port": 443},
                             "private_key": priv_k,
-                            "short_id": ["", "6ba85179e30d4fc2"],
+                            "short_id": ["", secrets.token_hex(8)],
                         },
                     },
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "tcp")
 
     elif proto == "hysteria2":
@@ -3520,7 +3645,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "udp")
         open_firewall_port(port, "tcp")
         # 面板部署 HY2 同样做 BBR + 32MB 缓冲调优（#38，与 CLI 同一套 sysctl）
@@ -3579,7 +3704,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "tcp")
         open_firewall_port(port, "udp")
 
@@ -3618,7 +3743,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "udp")
 
     elif proto == "trojan":
@@ -3654,7 +3779,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "tcp")
 
     elif proto == "anytls":
@@ -3690,7 +3815,7 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
                 }
             ]
         }
-        target_f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _atomic_write_json(target_f, doc)
         open_firewall_port(port, "tcp")
     else:
         return False, "未知协议类型", {}
@@ -3700,30 +3825,30 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         if old_raw is None:
             target_f.unlink(missing_ok=True)
         else:
-            target_f.write_bytes(old_raw)
+            _atomic_write(target_f, old_raw)
         # Reality 分支同时回滚 reality_key，避免公钥与回滚后的配置脱节
         if proto == "reality":
             if _rk_old is None:
                 _rk_f.unlink(missing_ok=True)
             else:
-                _rk_f.write_bytes(_rk_old)
+                _atomic_write(_rk_f, _rk_old)
         return False, f"配置预检失败，已回滚：{msg}", {}
 
-    ok_svc, svc_err = control_singbox("restart")
+    ok_svc, svc_err = _restart_singbox_verified()
     if not ok_svc:
         # 重启失败：同样回滚节点文件与 config.json，并用旧配置重启（#31/F6）
         if old_raw is None:
             target_f.unlink(missing_ok=True)
         else:
-            target_f.write_bytes(old_raw)
+            _atomic_write(target_f, old_raw)
         if proto == "reality":
             if _rk_old is None:
                 _rk_f.unlink(missing_ok=True)
             else:
-                _rk_f.write_bytes(_rk_old)
+                _atomic_write(_rk_f, _rk_old)
         merge_and_validate()
-        control_singbox("restart")
-        return False, f"重启 sing-box 失败，未生效、已还原旧配置：{svc_err}", {}
+        _ok_r, _err_r = _restart_singbox_verified()
+        return False, f"重启 sing-box 失败，未生效、已还原旧配置：{svc_err}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）"), {}
     if proto in ("reality", "trojan", "anytls"):
         p_label = f"TCP {port}"
     elif proto == "shadowsocks":
@@ -3736,6 +3861,8 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
     # F7：部署后健康检查（服务 active + 端口监听），失败不回滚但必须明确提示
     _hc_proto = "udp" if proto in ("hysteria2", "tuic") else "tcp"
     _tail += "\n" + _health_check(port, _hc_proto)
+    if _sb_note:
+        _tail += "\n注意：" + _sb_note
     return True, _tail, {}
 
 
@@ -3782,14 +3909,14 @@ def delete_inbound_node(payload: dict) -> tuple[bool, str]:
 
     ok, msg = merge_and_validate()
     if not ok:
-        target.write_bytes(bak)
+        _atomic_write(target, bak)
         if _relays_bak is not None:
             _save_relays(_relays_bak)
         return False, f"删除后校验异常，已恢复：{msg}"
-    ok_s, err_s = control_singbox("restart")
+    ok_s, err_s = _restart_singbox_verified()
     if not ok_s:
         # 重启失败：恢复节点文件与中继，服务仍在跑旧配置，明确报错而不是报删除成功（#18）
-        target.write_bytes(bak)
+        _atomic_write(target, bak)
         if _relays_bak is not None:
             _save_relays(_relays_bak)
         return False, f"节点文件已恢复：sing-box 重启失败（{err_s}），删除未生效，请检查配置或手动重启"
@@ -3906,45 +4033,47 @@ def build_uri(inbound: dict, user: dict, public_ip: str) -> str:
         if is_reality:
             pbk = get_reality_pbk(reality.get("private_key", ""))
             sids = reality.get("short_id") or [""]
-            sid = next((x for x in sids if x), "6ba85179e30d4fc2")
+            # M2：不猜 short_id——旧写死常量已去掉；取不到就留空（sid 参数空着，客户端走空 short_id）
+            sid = next((x for x in sids if x), "")
             return f"vless://{uid}@{host}:{port}?encryption=none&security=reality&type=tcp&sni={sni_q}&fp=chrome&pbk={urllib.parse.quote(pbk, safe='')}&sid={urllib.parse.quote(sid, safe='')}&flow={flow}#{remark}"
         _ws_path = ""
         if net == "ws":
             _p = (transport.get("path") or "").strip()
             if _p:
                 _ws_path = "&path=" + urllib.parse.quote(_p, safe="/")
-        # 自签回退时补 insecure=1（#58），否则客户端握手失败；其余分支已有对应参数
-        ins = "1" if is_self_cert else "0"
-        return f"vless://{uid}@{host}:{port}?encryption=none&security=tls&type={net}&sni={sni_q}&fp=chrome&flow={flow}&allowInsecure={ins}{_ws_path}#{remark}"
+        # 锁定 #3：链接里不再带 allowInsecure（#58 的旧做法已废止）——默认值必须是校验开启；
+        # 自签证书场景由用户在客户端里自行信任证书，不要在链接里替用户关掉校验。
+        return f"vless://{uid}@{host}:{port}?encryption=none&security=tls&type={net}&sni={sni_q}&fp=chrome&flow={flow}{_ws_path}#{remark}"
 
     if proto == "hysteria2":
         pwd = urllib.parse.quote(user.get("password", ""))
-        ins = "1" if is_self_cert else "0"
         peer = sni or "www.bing.com"
         peer_q = urllib.parse.quote(peer, safe="")
-        return f"hysteria2://{pwd}@{host}:{port}?peer={peer_q}&insecure={ins}&sni={peer_q}&alpn=h3#{remark}"
+        # 锁定 #3：不再带 insecure=（自签场景用户在客户端自行信任证书）
+        return f"hysteria2://{pwd}@{host}:{port}?peer={peer_q}&sni={peer_q}&alpn=h3#{remark}"
 
     if proto == "tuic":
         uid = user.get("uuid", "")
         pwd = urllib.parse.quote(user.get("password", ""))
         cc = inbound.get("congestion_control", "bbr")
-        ins = "1" if is_self_cert else "0"
-        return f"tuic://{uid}:{pwd}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={sni_q}&udp_relay_mode=native&allow_insecure={ins}#{remark}"
+        # 锁定 #3：不再带 allow_insecure=
+        return f"tuic://{uid}:{pwd}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={sni_q}&udp_relay_mode=native#{remark}"
 
     if proto == "trojan":
         pwd = urllib.parse.quote(user.get("password", ""))
-        ins = "1" if is_self_cert else "0"
-        return f"trojan://{pwd}@{host}:{port}?security=tls&sni={sni_q}&allowInsecure={ins}&fp=chrome#{remark}"
+        # 锁定 #3：不再带 allowInsecure=
+        return f"trojan://{pwd}@{host}:{port}?security=tls&sni={sni_q}&fp=chrome#{remark}"
 
     if proto == "anytls":
         pwd = urllib.parse.quote(user.get("password", ""))
-        ins = "1" if is_self_cert else "0"
-        return f"anytls://{pwd}@{host}:{port}?peer={sni_q}&insecure={ins}&sni={sni_q}#{remark}"
+        # 锁定 #3：不再带 insecure=
+        return f"anytls://{pwd}@{host}:{port}?peer={sni_q}&sni={sni_q}#{remark}"
 
     if proto == "shadowsocks":
         # F2：ss://<base64url 无填充(method:password)>@host:port#remark
+        # H2：多用户时 password 用复合密码 <serverPSK>:<userPSK>
         method = inbound.get("method", SS2022_METHOD)
-        pwd = user.get("password", "")
+        pwd = _ss_client_password(inbound, user)
         inner = base64.urlsafe_b64encode(f"{method}:{pwd}".encode()).decode().rstrip("=")
         return f"ss://{inner}@{host}:{port}#{remark}"
 
@@ -4267,11 +4396,12 @@ def make_user_obj(fname: str, proto: str, prefix: str, cred: str, existing: list
     full = f"{prefix}-{suffix}"
     if proto == "vless":
         flow = "xtls-rprx-vision" if vision else (existing[0].get("flow", "") if existing else "")
-        return {"name": full, "uuid": cred, **({"flow": flow} if flow else {})}
+        # M4 同类：手填凭据不是合法 UUID 时不能直接当 uuid 写（sing-box check 会报错），新生成一个
+        return {"name": full, "uuid": _tuic_uuid(cred), **({"flow": flow} if flow else {})}
     if proto in ("hysteria2", "trojan", "anytls"):
         return {"name": full, "password": cred}
     if proto == "tuic":
-        return {"name": full, "uuid": cred, "password": cred}
+        return {"name": full, "uuid": _tuic_uuid(cred), "password": cred}
     if proto == "shadowsocks":
         # F2：SS2022 凭据必须是合法 16 字节 base64 密钥，不是就现生成一个
         key = cred if _is_ss2022_key(cred) else _new_ss2022_key()
@@ -4341,7 +4471,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 ib = doc["inbounds"][0]
                 users = ib.setdefault("users", [])
                 users.append(make_user_obj(f.name, ib.get("type", ""), name, cred, users))
-                f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                _atomic_write_json(f, doc)
                 added += 1
 
         elif action == "delete":
@@ -4359,12 +4489,12 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                 # 只有真正会把该节点删空时才拒绝；要删的用户不在此节点时不拦
                 if users and len(filtered) == 0:
                     for bf, raw in backups.items():
-                        bf.write_bytes(raw)
+                        _atomic_write(bf, raw)
                     return False, "该节点仅剩此用户，请先为该节点加一个用户，或删除整个节点"
                 if len(filtered) != len(users):
                     deleted += 1
                 ib["users"] = filtered
-                f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                _atomic_write_json(f, doc)
 
         elif action == "rotate":
             # F9：改用户密钥——只改 scope 内该用户的凭据，VLESS 换 UUID，其余换密码（TUIC 只换密码不换 UUID）
@@ -4410,7 +4540,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
                         hit = True
                 if hit:
                     rotated.append(ib.get("tag", f.name))
-                    f.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    _atomic_write_json(f, doc)
             if not rotated:
                 return False, f"未在{'全部协议' if scope == 'all' else scope}找到用户 '{pfx or cred}'"
         else:
@@ -4419,16 +4549,16 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
         ok, msg = merge_and_validate()
         if not ok:
             for bf, raw in backups.items():
-                bf.write_bytes(raw)
+                _atomic_write(bf, raw)
             return False, f"配置预检失败，已自动回滚：{msg}"
 
-        ok_s, err_s = control_singbox("restart")
+        ok_s, err_s = _restart_singbox_verified()
         if not ok_s:
             for bf, raw in backups.items():
-                bf.write_bytes(raw)
+                _atomic_write(bf, raw)
             merge_and_validate()
-            control_singbox("restart")
-            return False, f"重启异常，已自动回滚：{err_s}"
+            _ok_r, _err_r = _restart_singbox_verified()
+            return False, f"重启异常，已自动回滚：{err_s}" + ("" if _ok_r else f"（注意：回滚重启后服务仍未起来：{_err_r}）")
         # 成功提示含用户名和节点数（#53），不再只说“已同步所有”
         if action == "add":
             scope_note = "" if scope == "all" else f"（该用户仅在 {scope} 协议可用）"
@@ -4444,7 +4574,7 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
         return True, f"已删除用户 {pfx}（{deleted} 个节点）{scope_note}，已同步并平滑重启 sing-box！"
     except Exception as exc:
         for bf, raw in backups.items():
-            bf.write_bytes(raw)
+            _atomic_write(bf, raw)
         return False, f"操作异常已回滚：{exc}"
 
 
@@ -5795,7 +5925,7 @@ async function togglePanelMode(){
   if(r.ok){
     const scheme = target?'https':'http';
     const port = window._panelPort||2012;
-    setTimeout(()=>{ location.href = scheme+'://'+location.hostname+':'+port+'/'; }, 2500);
+    setTimeout(()=>{ location.href = scheme+'://'+location.hostname+':'+port+BASE_PATH+'/'; }, 2500);
   }
 }
 // 多级菜单（T20261129-033 P1）：左侧一级导航 + 页面内二级切换
@@ -5835,7 +5965,8 @@ async function loadSettings(){
 async function setBasePath(){
   const v=document.getElementById('setBasePathIn').value.trim();
   const show=v||'（清除，跟随当前访问地址）';
-  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
+  // M8：访问路径不是访问控制——改路径只是换地址，不能当“隐藏入口”用；文案不再暗示它能防未授权访问
+  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：面板地址换成新路径，须用新路径重新打开面板；注意：访问路径只是地址前缀、不是访问控制，未登录仍需登录才能进面板。节点与订阅不受影响。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
   const r=await req('/api/settings/base_path',{method:'POST',body:JSON.stringify({base_path:v})});
   msg(r.message||r.error);
   if(r.ok){
@@ -5851,7 +5982,8 @@ async function setPort(){
   msg(r.message||r.error);
   if(r.ok&&r.port){
     const scheme=location.protocol==='https:'?'https':'http';
-    setTimeout(()=>{location.href=scheme+'://'+location.hostname+':'+r.port+'/';},2500);
+    // M5：跳转带上自定义访问路径（BASE_PATH 为空时就是根路径）
+    setTimeout(()=>{location.href=scheme+'://'+location.hostname+':'+r.port+BASE_PATH+'/';},2500);
   }
 }
 async function setBbr(enabled){
@@ -6140,7 +6272,11 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             return False
         m = ck.get("lgw_box_token")
-        return bool(m and verify_session(m.value, load_auth()["secret_key"]))
+        if not m:
+            return False
+        auth = load_auth()
+        # 锁定 #1：token 须绑定当前 session_epoch，logout/改密码后旧 token 立即 401
+        return verify_session(m.value, auth["secret_key"], auth.get("session_epoch", 0))
 
     def _norm_path(self):
         # 反代子路径加固（T20261129-033 续 / Poke 评审 §1）：反代不剥前缀时，
@@ -6273,41 +6409,63 @@ class Handler(BaseHTTPRequestHandler):
 
         ip = self.client_address[0]
         if self.path == "/api/login":
-            # 全局令牌桶（#63）：全站登录尝试过频时先挡掉，防分布式撞库拖垮面板
-            if not _global_login_allowed():
-                audit_log("login-blocked-global", "全局登录限流", ip)
-                return self.reply_json(429, {"ok": False, "error": "全局登录请求过于频繁，请稍后再试"})
-            # 按 IP 限流，读改写加锁（#17）
-            with _LOGIN_LOCK:
-                now = time.time()
-                hist = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
-                _login_fails[ip] = hist
-                limited = len(hist) >= LOGIN_MAX_RETRY
-            if limited:
-                audit_log("login-blocked-ip", "单 IP 登录限流", ip)
-                return self.reply_json(429, {"ok": False, "error": "登录尝试过多，请 15 分钟后再试"})
-
-            b = self.body_json()
-            auth = load_auth()
-            u_ok = hmac.compare_digest(b.get("username", ""), auth["username"])
-            p_ok = hmac.compare_digest(pbkdf2_hash(b.get("password", ""), auth["salt"]), auth["password_hash"])
-            if u_ok and p_ok:
+            # M6：外层 try/except——null 字段等异常不再直接断连接，返回 400 JSON 并记审计
+            try:
+                # 全局令牌桶（#63）：全站登录尝试过频时先挡掉，防分布式撞库拖垮面板
+                if not _global_login_allowed():
+                    audit_log("login-blocked-global", "全局登录限流", ip)
+                    return self.reply_json(429, {"ok": False, "error": "全局登录请求过于频繁，请稍后再试"})
+                # 按 IP 限流，读改写加锁（#17）
                 with _LOGIN_LOCK:
-                    _login_fails.pop(ip, None)
-                audit_log("login-ok", f"用户 {auth['username']} 登录成功", ip)
-                tk = sign_session(auth["username"], auth["secret_key"])
-                _secure = "; Secure" if ACTIVE_SSL_CTX is not None else ""
-                ck = f"lgw_box_token={tk}; HttpOnly{_secure}; SameSite=Strict; Path=/; Max-Age={SESSION_TTL}"
-                return self.reply_json(200, {"ok": True}, {"Set-Cookie": ck})
+                    now = time.time()
+                    hist = [t for t in _login_fails.get(ip, []) if now - t < LOGIN_WINDOW]
+                    _login_fails[ip] = hist
+                    limited = len(hist) >= LOGIN_MAX_RETRY
+                if limited:
+                    audit_log("login-blocked-ip", "单 IP 登录限流", ip)
+                    return self.reply_json(429, {"ok": False, "error": "登录尝试过多，请 15 分钟后再试"})
 
-            with _LOGIN_LOCK:
-                _login_fails.setdefault(ip, []).append(time.time())
-            audit_log("login-fail", "用户名或密码不正确", ip)
-            return self.reply_json(401, {"ok": False, "error": "用户名或密码不正确"})
+                b = self.body_json()
+                auth = load_auth()
+                # M6：null 字段防护——JSON null 会让 hmac.compare_digest 抛 TypeError
+                u_ok = hmac.compare_digest(str(b.get("username") or ""), auth["username"])
+                p_ok = hmac.compare_digest(pbkdf2_hash(str(b.get("password") or ""), auth["salt"]), auth["password_hash"])
+                if u_ok and p_ok:
+                    with _LOGIN_LOCK:
+                        _login_fails.pop(ip, None)
+                    audit_log("login-ok", f"用户 {auth['username']} 登录成功", ip)
+                    tk = sign_session(auth["username"], auth["secret_key"], auth.get("session_epoch", 0))
+                    _secure = "; Secure" if ACTIVE_SSL_CTX is not None else ""
+                    # L3：Cookie 作用域收到自定义访问路径内，不再 Path=/（多应用同域时互不串 cookie）
+                    _ck_path = get_panel_base_path() or "/"
+                    ck = f"lgw_box_token={tk}; HttpOnly{_secure}; SameSite=Strict; Path={_ck_path}; Max-Age={SESSION_TTL}"
+                    return self.reply_json(200, {"ok": True}, {"Set-Cookie": ck})
+
+                with _LOGIN_LOCK:
+                    _login_fails.setdefault(ip, []).append(time.time())
+                audit_log("login-fail", "用户名或密码不正确", ip)
+                return self.reply_json(401, {"ok": False, "error": "用户名或密码不正确"})
+            except Exception as exc:
+                audit_log("login-error", f"登录处理异常: {exc}", ip)
+                return self.reply_json(400, {"ok": False, "error": "登录请求无效"})
+
 
         if self.path == "/api/logout":
+            # L7：未登录时 logout 返回 401，不再无条件清 cookie（未登录的请求本就没有可清的会话）
+            if not self.authed():
+                return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
+            # 锁定 #1：logout 让已复制的 token 立即失效——session_epoch+1 并落盘，
+            # 之后所有旧 epoch 的 token 一律 401（只清浏览器 Cookie 拦不住已复制的 token）。
+            # 读-改-写持 _CONFIG_LOCK，避免两次 logout 并发丢一次 +1。
+            with _CONFIG_LOCK:
+                _auth = load_auth()
+                _auth["session_epoch"] = int(_auth.get("session_epoch", 0)) + 1
+                _save_auth(_auth)
+            audit_log("logout", "用户退出登录，旧会话已吊销", ip)
             _secure = "; Secure" if ACTIVE_SSL_CTX is not None else ""
-            ck = f"lgw_box_token=deleted; HttpOnly{_secure}; SameSite=Strict; Path=/; Max-Age=0"
+            # L3：清 cookie 的 Path 须与登录时一致，否则浏览器不清旧 token
+            _ck_path = get_panel_base_path() or "/"
+            ck = f"lgw_box_token=deleted; HttpOnly{_secure}; SameSite=Strict; Path={_ck_path}; Max-Age=0"
             return self.reply_json(200, {"ok": True}, {"Set-Cookie": ck})
 
         if not self.authed():
@@ -6324,7 +6482,7 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = merge_and_validate()
                 if not ok:
                     return self.reply_json(400, {"ok": False, "error": msg})
-                ok_s, err_s = control_singbox("restart")
+                ok_s, err_s = _restart_singbox_verified()
             audit_log("service-restart", "手动合并并重启" if ok_s else f"重启失败: {err_s}", ip)
             return self.reply_json(200 if ok_s else 500, {"ok": ok_s, "message": "分片合并校验通过，sing-box 已重启", "error": err_s})
 
@@ -6333,7 +6491,9 @@ class Handler(BaseHTTPRequestHandler):
             use_https = b.get("use_https")
             if not isinstance(use_https, bool):
                 return self.reply_json(400, {"ok": False, "error": "use_https 须为 true/false"})
-            ok, msg = set_panel_mode(use_https)
+            # 锁定 #2：设置变更也持全局配置锁（写 auth.json 的读-改-写不能与改密码/改路径并发）
+            with _CONFIG_LOCK:
+                ok, msg = set_panel_mode(use_https)
             audit_log("mode-set", f"切换为 {'HTTPS' if use_https else 'HTTP'}: {msg}", ip)
             return self.reply_json(200 if ok else 500, {"ok": ok, "message": msg, "error": msg})
 
@@ -6342,8 +6502,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/api/password/change":
             b = self.body_json()
-            ok, msg = change_admin_password(b.get("old_password", ""), b.get("new_password", ""),
-                                            b.get("new_username"))
+            # 锁定 #2：改密码是 auth.json 读-改-写（含 session_epoch+1），须持锁防并发丢更新
+            with _CONFIG_LOCK:
+                ok, msg = change_admin_password(b.get("old_password", ""), b.get("new_password", ""),
+                                                b.get("new_username"))
             audit_log("password-change", f"改密码 ok={ok}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
@@ -6361,14 +6523,16 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/api/settings/base_path":
             b = self.body_json()
-            ok, msg = set_panel_base_path(b.get("base_path", ""))
+            with _CONFIG_LOCK:
+                ok, msg = set_panel_base_path(b.get("base_path", ""))
             audit_log("settings-base-path", f"改访问路径 ok={ok}: {msg[:80]}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg,
                                                         "base_path": get_panel_base_path()})
 
         if self.path == "/api/settings/port":
             b = self.body_json()
-            ok, msg = set_panel_port(b.get("port"))
+            with _CONFIG_LOCK:
+                ok, msg = set_panel_port(b.get("port"))
             audit_log("settings-port", f"改端口 ok={ok}: {msg[:80]}", ip)
             _new_port = None
             if ok:
@@ -6382,7 +6546,8 @@ class Handler(BaseHTTPRequestHandler):
             b = self.body_json()
             if not isinstance(b.get("enabled"), bool):
                 return self.reply_json(400, {"ok": False, "error": "enabled 须为 true/false"})
-            ok, msg = set_bbr(b["enabled"])
+            with _CONFIG_LOCK:
+                ok, msg = set_bbr(b["enabled"])
             audit_log("settings-bbr", f"BBR {'开' if b['enabled'] else '关'} ok={ok}: {msg[:80]}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
@@ -6444,7 +6609,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
         if self.path == "/api/sub/rotate":
-            tok = rotate_sub_token()
+            # 锁定 #2：rotate 是 auth.json 读-改-写，须持锁
+            with _CONFIG_LOCK:
+                tok = rotate_sub_token()
             audit_log("sub-rotate", f"订阅 token 已重置，新 token 前 8 位 {tok[:8]}", ip)
             return self.reply_json(200, {"ok": True, "urls": sub_urls(tok), "token_prefix": tok[:8],
                                          "message": "订阅 token 已重置，旧订阅链接立即失效，请重新复制新链接。"})

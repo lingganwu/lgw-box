@@ -40,6 +40,27 @@ validate_port() {
         msg_err "端口不合法：${p}，须为 1-65535 的整数。"
         return 1
     fi
+    # Cue-4：9090 是 clash_api 保留口，面板/节点都不能占（占了 clash_api 绑不上，流量统计断掉）
+    if [[ "${p}" == "9090" ]]; then
+        msg_err "端口 9090 已被 clash_api 占用，请换一个端口。"
+        return 1
+    fi
+    return 0
+}
+
+# Cue-4：节点端口校验 = validate_port + 排除面板端口（auth.json 已存端口，未存时默认 2012）。
+# 节点占了面板口，面板重启就绑不上；面板口本身的校验走 validate_port（重部署同端口必须放行）。
+validate_node_port() {
+    local p="${1:-}"
+    validate_port "${p}" || return 1
+    local panel_port=2012
+    if [[ -f "/etc/lgw-box/panel/auth.json" ]]; then
+        panel_port="$(python3 -c 'import json;print(json.load(open("/etc/lgw-box/panel/auth.json")).get("port",2012))' 2>/dev/null || echo 2012)"
+    fi
+    if [[ "${p}" == "${panel_port}" ]]; then
+        msg_err "端口 ${p} 是面板端口（${panel_port}），节点不能占用，请换一个端口。"
+        return 1
+    fi
     return 0
 }
 
@@ -370,11 +391,13 @@ issue_acme_domain_cert() {
     fi
 
     # #61: 续期钩子——证书内联进 config.json，续期后必须重建配置并重启 sing-box 否则旧证书继续生效
-    cat > "${VA_DIR}/reload-cert.sh" <<'EOS'
-#!/usr/bin/env bash
-# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）
-SB_BIN="/etc/lgw-box/sing-box/sing-box"
-SB_CONF_DIR="/etc/lgw-box/sing-box/conf"
+    # L5：钩子里的路径改走 ${VA_DIR} 派生（安装目录变了钩子也跟着走）；VA_DIR 一行安装时写死，
+    # 其余三行运行时从 VA_DIR 派生，不再写死 /etc/lgw-box
+    {
+        printf '#!/usr/bin/env bash\n# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）\nVA_DIR="%s"\n' "${VA_DIR}"
+        cat <<'EOS'
+SB_BIN="${VA_DIR}/sing-box/sing-box"
+SB_CONF_DIR="${VA_DIR}/sing-box/conf"
 SB_FRAG_DIR="${SB_CONF_DIR}/config"
 set -e
 "${SB_BIN}" merge config.tmp.json -C "${SB_FRAG_DIR}" -D "${SB_CONF_DIR}"
@@ -387,6 +410,7 @@ elif command -v rc-service >/dev/null 2>&1; then
     rc-service sing-box restart
 fi
 EOS
+    } > "${VA_DIR}/reload-cert.sh"
     chmod 755 "${VA_DIR}/reload-cert.sh"
 
     if ! "$HOME/.acme.sh/acme.sh" --installcert -d "${domain}" \

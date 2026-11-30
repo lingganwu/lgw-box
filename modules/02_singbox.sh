@@ -314,7 +314,7 @@ fragment_name_suffix() {
         tuic) echo "TUIC_v5" ;;
         trojan) echo "Trojan_TLS" ;;
         anytls) echo "AnyTLS" ;;
-        shadowsocks) echo "Shadowsocks2022" ;;
+        shadowsocks) echo "Shadowsocks_2022" ;;
         *) echo "User" ;;
     esac
 }
@@ -415,7 +415,18 @@ pick_tls_material() {
 collect_all_users() {
     local files=("${SB_FRAG_DIR}"/*inbounds.json)
     [[ -e "${files[0]}" ]] || { echo '[]'; return 0; }
-    jq -s -c '[.[].inbounds[]?.users[]? | {prefix: ((.name // "default") | split("-")[0]), uuid: (.uuid // ""), password: (.password // "")}] | unique_by(.prefix) | map(select(.uuid != "" or .password != ""))' "${files[@]}" 2>/dev/null || echo '[]'
+    # Cue-5：旧逻辑 split("-")[0] 取首段 + unique_by(.prefix) 会把 phone-1/phone-2 全压成
+    # phone，新协议只复制到第一个用户。改成按协议后缀剥离取基名（与面板 _strip_proto_suffix
+    # 同规则），再按基名去重；无已知后缀时保留全名，绝不首段截取。
+    jq -s -c '
+      def strip_suffix:
+        (.name // "default") as $n
+        | (["VLESS_TLS_Vision","Reality_Vision","Hysteria2","TUIC_v5","Trojan_TLS","AnyTLS","Shadowsocks_2022","Shadowsocks2022","User"]
+           | map(. as $suf | select($n | endswith("-" + $suf)) | $suf) | first) as $s
+        | if $s and (($n | length) - ($s | length) - 1) > 0
+          then $n[0:(($n | length) - ($s | length) - 1)] else $n end;
+      [.[].inbounds[]?.users[]? | {prefix: strip_suffix, uuid: (.uuid // ""), password: (.password // "")}]
+      | unique_by(.prefix) | map(select(.uuid != "" or .password != ""))' "${files[@]}" 2>/dev/null || echo '[]'
 }
 
 # 确保拿到用户列表 JSON：已有用户全量收集，无用户时生成一个 default
@@ -462,7 +473,7 @@ _pick_free_port() {
     local i p
     for ((i=0; i<50; i++)); do
         p=$((RANDOM % (hi - lo + 1) + lo))
-        validate_port "${p}" >/dev/null 2>&1 || continue
+        validate_node_port "${p}" >/dev/null 2>&1 || continue
         check_port_fragment "${p}" "${ignore}" >/dev/null 2>&1 || continue
         check_port_system "${p}" "${proto}" >/dev/null 2>&1 || continue
         echo "${p}"
@@ -482,7 +493,7 @@ _prompt_port() {
     while true; do
         read -r -p "请输入 ${label} 监听端口 [回车默认 ${def}]: " p
         p="${p:-${def}}"
-        if validate_port "${p}" >&2 && check_port_fragment "${p}" "${ignore}" >&2 && check_port_system "${p}" "${proto}" >&2; then
+        if validate_node_port "${p}" >&2 && check_port_fragment "${p}" "${ignore}" >&2 && check_port_system "${p}" "${proto}" >&2; then
             echo "${p}"
             return 0
         fi
@@ -811,7 +822,7 @@ deploy_reality_cli() {
     msg_info "\n================ 部署 VLESS + Reality + Vision (免域名主力推荐) ================"
     read -r -p "请输入 TCP 监听端口 [回车随机 20000-29999]: " port
     port="${port:-$((RANDOM % 10000 + 20000))}"
-    validate_port "${port}" || return 1
+    validate_node_port "${port}" || return 1
     # F12: 分片内冲突 + 系统进程占用都查
     check_port_fragment "${port}" "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json" || return 1
     check_port_system "${port}" tcp || return 1
@@ -843,7 +854,7 @@ deploy_hysteria2_cli() {
     msg_info "\n================ 部署 Hysteria2 跨洋速度档 (UDP 高速抗丢包) ================"
     read -r -p "请输入 UDP 监听端口 [回车随机 30000-39999]: " port
     port="${port:-$((RANDOM % 10000 + 30000))}"
-    validate_port "${port}" || return 1
+    validate_node_port "${port}" || return 1
     # F12: 分片内冲突 + 系统进程占用都查
     check_port_fragment "${port}" "${SB_FRAG_DIR}/06_hysteria2_inbounds.json" || return 1
     check_port_system "${port}" udp || return 1
@@ -888,7 +899,7 @@ build_ss_users_json() {
         else
             ss_pass="$(openssl rand -base64 16 2>/dev/null || head -c 16 /dev/urandom | base64 | tr -d '\n')"
         fi
-        ss_users_json="$(echo "${ss_users_json}" | jq -c --arg p "${prefix}" --arg pw "${ss_pass}" '. + [{name: ($p + "-Shadowsocks2022"), password: $pw}]')"
+        ss_users_json="$(echo "${ss_users_json}" | jq -c --arg p "${prefix}" --arg pw "${ss_pass}" '. + [{name: ($p + "-Shadowsocks_2022"), password: $pw}]')"
     done
     echo "${ss_users_json}"
 }
@@ -900,7 +911,7 @@ deploy_shadowsocks2022_cli() {
     msg_info "加密方法：2022-blake3-aes-128-gcm（每用户独立 16 字节密钥）"
     read -r -p "请输入监听端口 [回车随机 40000-49999]: " port
     port="${port:-$((RANDOM % 10000 + 40000))}"
-    validate_port "${port}" || return 1
+    validate_node_port "${port}" || return 1
     # F12: 分片内冲突 + 系统进程占用都查
     check_port_fragment "${port}" "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json" || return 1
     check_port_system "${port}" both || return 1
@@ -960,7 +971,7 @@ deploy_extra_protocols_cli() {
 
     read -r -p "请输入监听端口 [回车随机 40000-49999]: " port
     port="${port:-$((RANDOM % 10000 + 40000))}"
-    validate_port "${port}" || return 1
+    validate_node_port "${port}" || return 1
     # F12: 目标分片 + 监听协议按选项映射；分片内冲突 + 系统进程占用都查
     local target_frag target_proto target_label
     case "${ex_opt}" in
@@ -994,10 +1005,12 @@ ss_uri_lines() {
     local filter_prefix="${1:-}"
     local frag="${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
     [[ -f "${frag}" ]] || return 0
-    local host port method
+    local host port method srv_pass
     host="$(get_public_ip)"
     port="$(jq -r '.inbounds[0].listen_port // empty' "${frag}" 2>/dev/null)"
     method="$(jq -r '.inbounds[0].method // empty' "${frag}" 2>/dev/null)"
+    # H2：分片顶层 password 是服务端 PSK，users[].password 是用户密钥
+    srv_pass="$(jq -r '.inbounds[0].password // empty' "${frag}" 2>/dev/null)"
     [[ -z "${port}" || -z "${method}" ]] && return 0
     local u name pass userinfo uri
     while IFS= read -r u; do
@@ -1006,6 +1019,8 @@ ss_uri_lines() {
         [[ -n "${filter_prefix}" ]] && [[ "${name}" != "${filter_prefix}-"* ]] && continue
         pass="$(echo "${u}" | jq -r '.password // empty')"
         [[ -z "${pass}" ]] && continue
+        # H2：多用户 SS-2022 客户端密码须是 <serverPSK>:<userPSK>（仅当两者都存在且不等）
+        if [[ -n "${srv_pass}" && "${srv_pass}" != "${pass}" ]]; then pass="${srv_pass}:${pass}"; fi
         # ss://BASE64URL(method:password)@host:port#remark（无填充）
         userinfo="$(printf '%s:%s' "${method}" "${pass}" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')"
         uri="ss://${userinfo}@${host}:${port}#$(printf '%s' "${name}" | jq -sRr @uri)"
@@ -1142,7 +1157,7 @@ edit_node_cli() {
     cur_port="$(jq -r '.inbounds[0].listen_port' "${frag}")"
     read -r -p "端口 [当前 ${cur_port}]，回车保持，输入新值修改: " new_port
     if [[ -n "${new_port}" && "${new_port}" != "${cur_port}" ]]; then
-        validate_port "${new_port}" || return 1
+        validate_node_port "${new_port}" || return 1
         check_port_fragment "${new_port}" "${frag}" || return 1
         check_port_system "${new_port}" "$(proto_for_type "${ftype}")" || return 1
         jq_update_inplace "${frag}" --argjson p "${new_port}" '.inbounds[0].listen_port = $p' || { msg_err "修改端口失败。"; return 1; }

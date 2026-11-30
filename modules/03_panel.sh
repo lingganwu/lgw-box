@@ -105,7 +105,7 @@ EOF
 
 replace_panel_cert_cli() {
     msg_info "\n--- 替换网页管理面板自定义 SSL 证书路径 ---"
-    msg_warn "提示：网页端面板也支持直接选择本地证书文件上传热切换。"
+    msg_warn "提示：网页端面板也支持直接选择本地证书文件上传，应用后重启生效。"
     read -r -p "请输入证书公钥完整路径 (.crt / .pem): " c_path
     read -r -p "请输入证书私钥完整路径 (.key / .pem): " k_path
     python3 - "${c_path}" "${k_path}" <<'PY'

@@ -142,7 +142,7 @@ lgw-box/
 ├── panel/
 │ └── server.py # 零依赖 HTTPS 网页管理面板（Python3 标准库）
 ├── documents/
-│ └── sing-box.json # 客户端分流模板（离线备用，需先填入真实节点信息）
+│ └── sing-box.json # 客户端分流模板（离线备用；含 YOUR_SERVER_IP / YOUR_PUBLIC_KEY 等占位符，需先填入真实节点信息才能用，填前不能直接拿它跑 sing-box check 当配置基线）
 ├──.github/workflows/ci.yml # CI：bash -n、shellcheck、py_compile、ruff、密钥扫描、面板冒烟测试
 ├──.gitignore # 运行时密钥与本地构建文件（永不提交）
 └── LICENSE # AGPL-3.0
