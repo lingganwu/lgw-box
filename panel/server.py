@@ -431,7 +431,7 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
 
     if ACTIVE_SSL_CTX is not None:
         ACTIVE_SSL_CTX.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
-    msg = "证书与私钥配对校验通过，已零停机热加载生效！通过对应域名访问即可显示绿锁。（仅对网页面板生效，节点配置未动；如需同步到节点，请勾选“同时应用到以下节点”）"
+    msg = "证书与私钥配对校验通过，已热加载生效！通过对应域名访问即可生效（受信任的域名证书显示绿锁，自签证书仍会提示不受信任）。（仅对网页面板生效，节点配置未动；如需同步到节点，请勾选“同时应用到以下节点”）"
     apply_nodes = payload.get("apply_nodes") or []
     if apply_nodes:
         node_msg = _apply_cert_to_nodes(apply_nodes, cert_src, key_src)
@@ -3201,7 +3201,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div class="page hidden" id="page-cert">
   <div class="card">
     <details>
-      <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 零停机切换浏览器绿锁）</summary>
+      <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 热加载生效）</summary>
       <div style="margin-top:12px;font-size:13px;color:var(--sub);background:#0f172a;padding:10px 14px;border-radius:8px;border:1px solid var(--border);">
         当前生效证书：<strong style="color:var(--text);" id="cSource">-</strong> | 主体：<code id="cSubj">-</code> | 到期：<code id="cExp">-</code>
       </div>
