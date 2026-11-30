@@ -53,6 +53,8 @@ bootstrap_if_needed() {
                 cp -rf "${dir}/modules/"*.sh "${INSTALL_HOME}/modules/"
                 cp -f "${dir}/panel/server.py" "${INSTALL_HOME}/panel/server.py"
                 [[ -f "${dir}/documents/sing-box.json" ]] && cp -f "${dir}/documents/sing-box.json" "${INSTALL_HOME}/documents/sing-box.json"
+                # 第 12-1 项：本地克隆分支也要拷 VERSION，否则菜单读不到语义版本
+                [[ -f "${dir}/VERSION" ]] && cp -f "${dir}/VERSION" "${INSTALL_HOME}/VERSION"
                 chmod 755 "${INSTALL_HOME}/install.sh" "${INSTALL_HOME}"/modules/*.sh "${INSTALL_HOME}/panel/server.py"
                 touch "${INSTALL_HOME}/.first-run"
             fi
@@ -140,7 +142,7 @@ main_menu() {
         echo -e " 跨洋高延迟线路可加装 [3. Hysteria2]；喜欢网页可视化直接装 [1]。"
         echo -e "\033[31m==============================================================\033[0m"
         echo -e "\033[32m 1. [网页管理面板] 安装 / 管理 HTTP/HTTPS 网页控制台 (含一键建节点 & 自定义证书)\033[0m"
-        echo -e "\033[33m 2. [默认主力推荐] 一键部署 VLESS + Reality + Vision (免域名/抗封锁最强)\033[0m"
+        echo -e "\033[33m 2. [默认主力推荐] 一键部署 VLESS + Reality + Vision (免域名、在常见检测下抗封锁较好)\033[0m"
         echo -e "\033[33m 3. [跨洋高速档位] 一键部署 Hysteria2 速度档 (免域名可用/UDP抗丢包满速)\033[0m"
         echo -e "\033[33m 4. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS / Shadowsocks 2022 或删除单个节点\033[0m"
         echo -e "\033[33m 5. [用户与订阅]   查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅\033[0m"

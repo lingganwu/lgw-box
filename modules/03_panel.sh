@@ -99,6 +99,12 @@ EOF
         fi
     fi
     msg_ok " ---> lgw-box HTTPS 网页管理面板已启动！(监听端口: TCP ${port})"
+    # Caddy 反代自动跟随（看守，modules/04_caddy_watch.sh）：面板装好后，若检测到
+    # Caddy 在运行，就装好看守；之后面板改 base_path / 端口时 Caddy 路由自动同步，
+    # 不用再手动改 Caddy 配置。装不上也不影响面板本身（函数内已兜底，绝不返回非零）。
+    if declare -F caddy_watch_install >/dev/null 2>&1; then
+        caddy_watch_install || true
+    fi
 }
 
 replace_panel_cert_cli() {
@@ -185,6 +191,10 @@ manage_panel_menu() {
             systemctl disable --now lgw-box-panel.service 2>/dev/null || rc-service lgw-box-panel stop 2>/dev/null || true
             rm -f "${PANEL_SVC}" /etc/init.d/lgw-box-panel
             systemctl daemon-reload 2>/dev/null || true
+            # 面板停了就不用再同步路由：同时清理 Caddy 看守（片段清空并 reload 恢复默认）
+            if declare -F caddy_watch_uninstall >/dev/null 2>&1; then
+                caddy_watch_uninstall || true
+            fi
             msg_ok " ---> 面板服务已卸载，sing-box 节点保持完好。"
             ;;
         7) toggle_panel_mode_cli ;;
@@ -195,9 +205,9 @@ show_novice_guide_cli() {
     msg_info "\n================ 零基础小白必读：协议选型与域名指南 ================"
     msg_ok "【一、协议推荐及原因】"
     echo " 1. 首选主力：VLESS + Reality + Vision（主菜单选 2，不需要域名！）"
-    echo "    原因：借用 Mozilla/微软/苹果等大厂真实网站完成 TLS 握手，无证书续期烦恼，抗封锁最强。"
+    echo "    原因：借用 Mozilla/微软/苹果等大厂真实网站完成 TLS 握手，无证书续期烦恼，在常见检测下抗封锁较好。"
     echo " 2. 跨洋提速：Hysteria2 速度档（主菜单选 3，默认不需要域名！）"
-    echo "    原因：基于 QUIC/UDP 强力抗丢包，美西（如洛杉矶）高延迟或晚高峰跑满家宽首选。"
+    echo "    原因：基于 QUIC/UDP 强力抗丢包，美西（如洛杉矶）高延迟或晚高峰提速首选（在 VPS 出口带宽与线路条件允许时，单连接可接近跑满本地家宽）。"
     echo " 3. 备选扩展：TUIC v5 / Trojan / AnyTLS（主菜单选 4）"
     echo "    原因：适合多协议备用；老旧易被识别的 VMess 协议已从本套件彻底淘汰。"
     echo ""
@@ -221,6 +231,18 @@ restore_lgw_box_backup() {
     rm -f "${VA_DIR}"/modules/[0-9][0-9]_*.sh
     cp -rf "${bak_d}/modules/"*.sh "${VA_DIR}/modules/" 2>/dev/null || true
     cp -f "${bak_d}/server.py" "${PANEL_DIR}/server.py" 2>/dev/null || true
+    # #44b（第 12-2 项）：同时恢复 .version / VERSION；备份里没有（更新前就不存在）
+    # 时删掉，避免回滚后旧代码配新版本号、下次更新误判“已是最新”
+    if [[ -f "${bak_d}/.version" ]]; then
+        cp -f "${bak_d}/.version" "${VA_DIR}/.version" 2>/dev/null || true
+    else
+        rm -f "${VA_DIR}/.version"
+    fi
+    if [[ -f "${bak_d}/VERSION" ]]; then
+        cp -f "${bak_d}/VERSION" "${VA_DIR}/VERSION" 2>/dev/null || true
+    else
+        rm -f "${VA_DIR}/VERSION"
+    fi
     chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py" 2>/dev/null || true
 }
 
@@ -278,6 +300,9 @@ update_lgw_box_suite() {
     cp -f "${VA_DIR}/install.sh" "${bak_d}/" 2>/dev/null || true
     cp -rf "${VA_DIR}/modules" "${bak_d}/" 2>/dev/null || true
     cp -f "${PANEL_DIR}/server.py" "${bak_d}/" 2>/dev/null || true
+    # #44b（第 12-2 项）：.version / VERSION 也备份（存在才拷），回滚时一并恢复
+    [[ -f "${VA_DIR}/.version" ]] && cp -f "${VA_DIR}/.version" "${bak_d}/" 2>/dev/null || true
+    [[ -f "${VA_DIR}/VERSION" ]] && cp -f "${VA_DIR}/VERSION" "${bak_d}/" 2>/dev/null || true
     msg_info " ---> 已备份当前版本到 ${bak_d}"
     # #52: 更新前清空 modules 再拷，避免上游删除的模块文件残留
     rm -f "${VA_DIR}"/modules/[0-9][0-9]_*.sh
@@ -289,8 +314,8 @@ update_lgw_box_suite() {
     [[ -f "${tmp_d}/VERSION" ]] && cp -f "${tmp_d}/VERSION" "${VA_DIR}/VERSION"
     chmod 755 "${VA_DIR}/install.sh" "${VA_DIR}"/modules/*.sh "${PANEL_DIR}/server.py"
     ln -sf "${VA_DIR}/install.sh" /usr/bin/lgw
-    # #44: 写新版本（commit sha + 时间）
-    printf '%s %s\n' "${new_sha:-unknown}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${VA_DIR}/.version"
+    # #44b（第 12-2 项）：.version 不在这里写，移到全部重启校验成功后；
+    # 之前写在这里会导致回滚后旧代码配新 sha，下次更新误判“已是最新”
     # 重启面板（仅当之前在运行时才重启；未装面板不算失败）；失败则自动还原（#45）
     local panel_ok=0
     if [[ "${RELEASE}" == "alpine" ]]; then
@@ -336,6 +361,18 @@ update_lgw_box_suite() {
         fi
     fi
     rm -rf "${tmp_d}"
+    # Caddy 看守同步：新模块已拷入，若看守已装（或 Caddy 在运行），同步更新看守脚本并跑一轮。
+    # 注意：运行中的 shell 还是旧模块，先 source 新的 04 模块再调（函数不存在则跳过，
+    # 即首次引入看守的这次更新——此时看守尚未安装，下次装面板时会自动补装）。
+    if [[ -f "${VA_DIR}/modules/04_caddy_watch.sh" ]]; then
+        # shellcheck source=/dev/null
+        source "${VA_DIR}/modules/04_caddy_watch.sh" 2>/dev/null || true
+        if declare -F caddy_watch_install >/dev/null 2>&1; then
+            caddy_watch_install || true
+        fi
+    fi
+    # #44b（第 12-2 项）：版本号只在全部重启校验成功后才写（commit sha + 时间）
+    printf '%s %s\n' "${new_sha:-unknown}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${VA_DIR}/.version"
     if [[ -n "${old_sha}" && -n "${new_sha}" ]]; then
         msg_ok " ---> 更新完成（${old_sha:0:12} → ${new_sha:0:12}，现有节点与面板登录密码无损保留）！请重新输入 lgw。"
     else
@@ -354,6 +391,7 @@ uninstall_all_lgw_box() {
     echo "  - 系统调优文件 /etc/sysctl.d/99-lgw-box-singbox.conf"
     echo "  - iptables 端口跳跃规则、ufw/firewalld 放行规则"
     echo "  - ACME 证书工具 ~/.acme.sh 及其定时续期任务"
+    echo "  - Caddy 反代看守（调度/脚本/片段清空，Caddy 路由恢复默认）"
     echo "  - 安装目录 ${VA_DIR} 与命令 /usr/bin/lgw"
     echo ""
     msg_warn "如需保留订阅，请先取消：主菜单 5 → 1 导出订阅并保存好。"
@@ -383,6 +421,11 @@ uninstall_all_lgw_box() {
     rc-service lgw-box-panel stop 2>/dev/null || true
     rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/lgw-box-panel.service /etc/init.d/sing-box /etc/init.d/lgw-box-panel
     systemctl daemon-reload 2>/dev/null || true
+    # Caddy 看守清理（必须在 rm -rf ${VA_DIR} 之前，函数要读配置找片段路径）：
+    # 停调度、删脚本/状态，片段清空并 reload Caddy 恢复默认。
+    if declare -F caddy_watch_uninstall >/dev/null 2>&1; then
+        caddy_watch_uninstall || true
+    fi
     # #9: 4 类残留逐项清理并回显
     # ① sysctl BBR 调优文件
     if [[ -f /etc/sysctl.d/99-lgw-box-singbox.conf ]]; then
@@ -412,22 +455,52 @@ uninstall_all_lgw_box() {
     else
         msg_info "  [3/4] 未安装 acme.sh，跳过"
     fi
-    # ④ ufw/firewalld 放行规则（按上面收集的端口反删）
+    # ④ 防火墙放行规则（按上面收集的端口反删；ufw/firewalld/nft 三者独立检查——
+    # 防火墙可能中途换过，残留可能来自任意一种；nft 与 01_env.sh allow_port 的
+    # nft 兜底对应：inet/ip filter input 链里的 "<proto> dport <port> accept"，按端口 + handle 反删）
+    local _fw_names=()
     if [[ "${#_ports[@]}" -gt 0 ]] && command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
         for _p in "${_ports[@]}"; do
             ufw --force delete allow "${_p}/tcp" >/dev/null 2>&1 || true
             ufw --force delete allow "${_p}/udp" >/dev/null 2>&1 || true
         done
-        msg_ok "  [4/4] 已清理 ufw 放行规则（端口：${_ports[*]}）"
-    elif [[ "${#_ports[@]}" -gt 0 ]] && command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
+        _fw_names+=("ufw")
+    fi
+    if [[ "${#_ports[@]}" -gt 0 ]] && command -v firewall-cmd >/dev/null 2>&1 && systemctl is-active --quiet firewalld 2>/dev/null; then
         for _p in "${_ports[@]}"; do
             firewall-cmd --zone=public --remove-port="${_p}/tcp" --permanent >/dev/null 2>&1 || true
             firewall-cmd --zone=public --remove-port="${_p}/udp" --permanent >/dev/null 2>&1 || true
         done
         firewall-cmd --reload >/dev/null 2>&1 || true
-        msg_ok "  [4/4] 已清理 firewalld 放行规则（端口：${_ports[*]}）"
+        _fw_names+=("firewalld")
+    fi
+    if [[ "${#_ports[@]}" -gt 0 ]] && command -v nft >/dev/null 2>&1 && [[ -n "$(nft list ruleset 2>/dev/null)" ]]; then
+        local _nft_del=0 _family _nft_port _proto _line _h
+        local -a _cs=()
+        for _family in inet ip; do
+            _cs=("${_family}" filter input)
+            nft list chain "${_cs[@]}" >/dev/null 2>&1 || continue
+            for _p in "${_ports[@]}"; do
+                _nft_port="${_p//:/-}"
+                for _proto in tcp udp; do
+                    while IFS= read -r _line; do
+                        _h="$(printf '%s' "${_line}" | sed -n 's/.*handle \([0-9][0-9]*\).*/\1/p')"
+                        [[ -n "${_h}" ]] || continue
+                        if nft delete rule "${_cs[@]}" handle "${_h}" >/dev/null 2>&1; then
+                            _nft_del=1
+                        fi
+                    done < <(nft -a list chain "${_cs[@]}" 2>/dev/null | grep -F "${_proto} dport ${_nft_port} accept" || true)
+                done
+            done
+        done
+        if [[ "${_nft_del}" -eq 1 ]]; then
+            _fw_names+=("nftables")
+        fi
+    fi
+    if [[ "${#_fw_names[@]}" -gt 0 ]]; then
+        msg_ok "  [4/4] 已清理防火墙放行规则（${_fw_names[*]}，端口：${_ports[*]}）"
     else
-        msg_info "  [4/4] 未检测到启用的 ufw/firewalld 或无待清理端口，跳过"
+        msg_info "  [4/4] 未检测到启用的防火墙或无待清理端口，跳过"
     fi
     rm -rf "${VA_DIR}" /usr/bin/lgw /usr/sbin/lgw
     msg_ok " ---> lgw-box 管理套件与全部组件已彻底卸载干净。"

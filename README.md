@@ -10,8 +10,8 @@
 
 | 协议名称 | 推荐定位 | 需要域名吗 | 推荐原因与适用场景 |
 |:--- |:--- |:--- |:--- |
-| **VLESS + Reality + Vision** | **主力首选（必装）** | **不需要** | 借用 Mozilla / 微软 / 苹果等大厂真实网站完成 TLS 握手，消除自建特征，无证书过期问题，抗封锁能力最强，适合所有日常线路。 |
-| **Hysteria2（速度档）** | **跨洋高延迟提速** | **默认不需要** | 基于 QUIC/UDP 抗丢包协议，专为美西（如洛杉矶）高延迟或晚高峰丢包线路设计，单连接即可跑满本地家宽。 |
+| **VLESS + Reality + Vision** | **主力首选（必装）** | **不需要** | 借用 Mozilla / 微软 / 苹果等大厂真实网站完成 TLS 握手，消除自建特征，无证书过期问题，在常见检测下抗封锁能力较好，适合多数日常线路。 |
+| **Hysteria2（速度档）** | **跨洋高延迟提速** | **默认不需要** | 基于 QUIC/UDP 抗丢包协议，专为美西（如洛杉矶）高延迟或晚高峰丢包线路设计，在 VPS 出口带宽与线路条件允许时，单连接可接近跑满本地家宽。 |
 | **TUIC v5 / Trojan / AnyTLS** | **多协议备用扩展** | **按需可选** | 适合有特定客户端偏好的备用场景（老旧易被识别封端口的 `VMess` 协议已从本仓库彻底移除）。 |
 
 ### 2. 绑域名 vs 不绑域名怎么选？
@@ -69,6 +69,15 @@ lgw
 - 自定义 SSL 证书上传 / 路径替换：支持网页上传 `.crt` / `.key`、粘贴 PEM 文本、或填写服务器已有证书路径；后台自动用 openssl 校验公私钥是否匹配，匹配后零停机热加载，填错自动拦截不崩面板，带“一键恢复默认自签证书”兜底；服务器上有多个域名证书时，部署节点会列出可用证书供选择，默认用上次用过的那张
 - 协议推荐与域名决策卡片：面板首页直接写明各协议优劣、推荐原因及是否需要域名
 
+**自定义访问路径与 Caddy 反代自动跟随：**
+
+- 面板支持自定义访问路径（设置页「面板访问路径」，如 `/lgw`；留空 = 跟随当前访问地址，默认 `/lgw-panel/`）。
+- 面板经 Caddy 反代域名访问时，装面板会自动装一个 **Caddy 看守**（`modules/04_caddy_watch.sh`）：面板改访问路径或端口后，看守读 `auth.json` 里的 `base_path` / `port` / `use_https`，重写 Caddy 面板路由片段并 reload Caddy，约 2 分钟内生效（面板改完立即 touch 标记，systemd path 单元会立刻触发一轮）。
+- 看守只写自己的片段文件（默认 `/etc/caddy/lgw-box-panel.caddyfile`），绝不改主 Caddyfile、不动 `/muse/` 等其他路由；只读 `auth.json` 的三个字段，不读密码/token。
+- **只需手动做一次**：在主 Caddyfile 的域名 site 块里加一行 `import /etc/caddy/lgw-box-panel.caddyfile`，再 reload 一次 Caddy。装面板时若检测到 Caddy，会打印这一步的提示。
+- 看守装不上（没装 Caddy、或 Caddy 在 Docker 里）也不影响面板本身；Caddy 在 Docker 里时，在 `/etc/lgw-box/caddy-watch.conf` 里填 `LGW_CADDY_RELOAD_CMD`（如 `docker exec caddy caddy reload`）。状态查看：`/etc/lgw-box/caddy-watch.sh status`；日志：`/etc/lgw-box/caddy-watch.log`。
+- 卸载面板/彻底卸载时会同时清理看守，片段清空并 reload Caddy 恢复默认；主 Caddyfile 里的 `import` 那行可顺手删掉。
+
 **面板安全：**
 
 - PBKDF2-HMAC-SHA256 加盐哈希存密码，HttpOnly + Secure Cookie 签名令牌
@@ -84,7 +93,7 @@ lgw
 
 ```
 1. [网页管理面板] 安装 / 管理 HTTPS 网页控制台（含一键建节点 & 自定义证书）
-2. [默认主力推荐] 一键部署 VLESS + Reality + Vision（免域名/抗封锁最强）
+2. [默认主力推荐] 一键部署 VLESS + Reality + Vision（免域名、在常见检测下抗封锁较好）
 3. [跨洋高速档位] 一键部署 Hysteria2 速度档（免域名可用/UDP抗丢包满速）
 4. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS 或删除单个节点
 5. [用户与订阅] 查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅

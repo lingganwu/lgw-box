@@ -23,6 +23,7 @@ import platform
 import re
 import secrets
 import shutil
+import socket
 import ssl
 import subprocess
 import sys
@@ -143,6 +144,19 @@ def _is_ss2022_key(s: str) -> bool:
         return len(raw) == SS2022_KEY_BYTES
     except Exception:
         return False
+
+
+def _strip_proto_suffix(name: str, suffix: str) -> str:
+    """去协议后缀取用户名基名（第六批①）：用户名形如 phone-1-Trojan_TLS，
+    协议后缀由分片文件名定（PROTO_SUFFIX_MAP）。只去掉尾部 -<suffix>，保留
+    连字符基名（phone-1）；名字不以该后缀结尾时原样返回。绝不用首段截取
+    split("-", 1)[0]——它会把 phone-1/phone-2/phone-10 全压成 phone，导致
+    删用户、部署新协议、SS2022 重部署时同名混同、误删。"""
+    n = name or ""
+    if suffix and n.endswith("-" + suffix):
+        stripped = n[: -len(suffix) - 1]
+        return stripped if stripped else n
+    return n
 
 
 class ReusableHTTPSServer(ThreadingHTTPServer):
@@ -442,6 +456,357 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
     return True, msg
 
 
+# ---- 证书自动申请与自动发现（2026-11-30，老板要求）----
+# 功能 1：填域名自动申请（HTTP-01，单域名；通配符需 DNS-01，走 lgw 菜单 + Cloudflare Token）。
+# 功能 2：方式 A 自动发现服务器上已签发的证书并填入路径。
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")
+
+
+def _valid_issue_domain(domain: str) -> tuple[bool, str]:
+    """校验待签发域名：单域名 HTTP-01。返回 (ok, 错误信息)。"""
+    d = (domain or "").strip().lower()
+    if not d:
+        return False, "域名不能为空"
+    if "*" in d:
+        return False, "通配符证书（*.example.com）不能走 HTTP-01 验证，需 DNS-01：请用终端 lgw 菜单 → 申请自有域名证书 → 选 Cloudflare DNS API 验证，并准备好 Cloudflare API Token（需 Zone:DNS:Edit 权限）"
+    try:
+        ipaddress.ip_address(d)
+        return False, "不能为域名证书申请 IP 地址，请输入域名"
+    except ValueError:
+        pass
+    if len(d) > 253:
+        return False, "域名过长（最多 253 字符）"
+    if not _DOMAIN_RE.match(d):
+        return False, "域名格式不正确（如 sub.example.com；仅限字母、数字、连字符与点，且需带顶级域名）"
+    return True, ""
+
+
+def _check_cert_key_pair(cert_path: str, key_path: str) -> tuple[bool, dict]:
+    """校验一对证书/私钥文件：能解析、配对匹配。返回 (ok, 信息 dict)。只读，不写。"""
+    cp, kp = Path(str(cert_path)), Path(str(key_path))
+    if not cp.is_file() or not kp.is_file():
+        return False, {"error": "证书或私钥文件不存在"}
+    try:
+        p1 = subprocess.run(["openssl", "x509", "-in", str(cp), "-noout", "-pubkey"],
+                            capture_output=True, text=True, timeout=5)
+        p2 = subprocess.run(["openssl", "pkey", "-in", str(kp), "-pubout"],
+                            capture_output=True, text=True, timeout=5)
+        if p1.returncode != 0 or not p1.stdout.strip():
+            return False, {"error": "证书文件格式无效"}
+        if p2.returncode != 0 or not p2.stdout.strip():
+            return False, {"error": "私钥文件格式无效或带有密码保护"}
+        if p1.stdout.strip() != p2.stdout.strip():
+            return False, {"error": "证书与私钥不匹配"}
+    except Exception as exc:
+        return False, {"error": f"校验失败：{exc}"}
+    domains = _cert_domains(str(cp))
+    usable = [d for d in domains if not d.startswith("*.")]
+    expires, days_left = "-", None
+    try:
+        out = subprocess.check_output(["openssl", "x509", "-in", str(cp), "-noout", "-enddate"],
+                                      stderr=subprocess.DEVNULL, timeout=5).decode("utf-8", errors="ignore")
+        for ln in out.splitlines():
+            if ln.startswith("notAfter="):
+                expires = ln.split("=", 1)[1].strip()
+                try:
+                    exp_dt = datetime.strptime(expires, "%b %d %H:%M:%S %Y %Z").replace(tzinfo=timezone.utc)
+                    days_left = (exp_dt - datetime.now(timezone.utc)).days
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    return True, {"domain": usable[0] if usable else (domains[0] if domains else "-"),
+                  "domains": domains, "expires": expires, "days_left": days_left}
+
+
+def discover_certs() -> list:
+    """扫描服务器上已签发的证书（只读不写），只返回通过配对校验的候选。
+    扫描位置：/etc/lgw-box/tls/、acme.sh（~/.acme.sh/<域名>[/_ecc]/）、certbot
+    （/etc/letsencrypt/live/<域名>/）、1Panel（…/sites/*/ssl/）、当前面板证书。
+    返回按到期日由远及近排序。"""
+    found = []
+    seen = set()
+
+    def _add(cert_p, key_p, source):
+        key = (str(cert_p), str(key_p))
+        if key in seen:
+            return
+        seen.add(key)
+        ok, info = _check_cert_key_pair(str(cert_p), str(key_p))
+        if not ok:
+            return
+        found.append({"domain": info["domain"], "domains": info["domains"],
+                      "cert_path": str(cert_p), "key_path": str(key_p),
+                      "expires": info["expires"], "days_left": info["days_left"],
+                      "source": source})
+
+    # ① lgw-box 自己的 tls 目录（shell --installcert 落点：<域名>.crt + <域名>.key）
+    tls_dir = AGENT_BASE / "tls"
+    if tls_dir.is_dir():
+        for crt in sorted(tls_dir.glob("*.crt")):
+            _add(crt, tls_dir / (crt.stem + ".key"), "lgw-box tls 目录")
+    # ② acme.sh（~/.acme.sh/<域名> 或 <域名>_ecc/，ec-256 时为后者）
+    acme_home = Path.home() / ".acme.sh"
+    if acme_home.is_dir():
+        for d in sorted(acme_home.iterdir()):
+            if not d.is_dir() or d.name.startswith("."):
+                continue
+            full = d / "fullchain.cer"
+            cert = full if full.is_file() else (d / (d.name.replace("_ecc", "") + ".cer"))
+            key = d / (d.name.replace("_ecc", "") + ".key")
+            _add(cert, key, f"acme.sh（{d.name}）")
+    # ③ certbot（/etc/letsencrypt/live/<域名>/fullchain.pem + privkey.pem）
+    le_live = Path("/etc/letsencrypt/live")
+    if le_live.is_dir():
+        for d in sorted(le_live.iterdir()):
+            if d.is_dir():
+                _add(d / "fullchain.pem", d / "privkey.pem", f"certbot（{d.name}）")
+    # ④ 1Panel（…/sites/<站点>/ssl/：同名 .pem/.crt 配 .key；另认 fullchain.pem/privkey.pem）
+    for ssl_dir in sorted(Path("/opt/1panel/apps/openresty/openresty/www/sites").glob("*/ssl")):
+        if not ssl_dir.is_dir():
+            continue
+        _add(ssl_dir / "fullchain.pem", ssl_dir / "privkey.pem", f"1Panel（{ssl_dir.parent.name}）")
+        for crt in sorted(list(ssl_dir.glob("*.pem")) + list(ssl_dir.glob("*.crt"))):
+            if crt.name in ("fullchain.pem", "privkey.pem"):
+                continue
+            _add(crt, ssl_dir / (crt.stem + ".key"), f"1Panel（{ssl_dir.parent.name}）")
+    # ⑤ 当前面板在用的证书
+    _add(CERT_FILE, KEY_FILE, "当前面板证书")
+
+    def _sort_key(c):
+        dl = c.get("days_left")
+        return -(dl if isinstance(dl, int) else -10**9)
+    found.sort(key=_sort_key)
+    return found
+
+
+def _ensure_reload_cert_hook() -> None:
+    """保证 ACME 续期钩子存在（与 shell 的 reload-cert.sh 同款：合并分片 + 校验 + 重启 sing-box）。
+    只在缺失时写一份，不覆盖已有的。"""
+    hook = AGENT_BASE / "reload-cert.sh"
+    if hook.is_file():
+        return
+    try:
+        hook.write_text(
+            "#!/usr/bin/env bash\n"
+            "# lgw-box ACME 续期钩子：重新合并分片并重启 sing-box（证书已内联进 config.json，必须重建才生效）\n"
+            f"SB_BIN=\"{SB_BIN}\"\n"
+            f"SB_CONF_DIR=\"{SB_WORK_DIR}\"\n"
+            f"SB_FRAG_DIR=\"{SB_FRAG_DIR}\"\n"
+            "set -e\n"
+            "\"${SB_BIN}\" merge config.tmp.json -C \"${SB_FRAG_DIR}\" -D \"${SB_CONF_DIR}\"\n"
+            "\"${SB_BIN}\" check -c \"${SB_CONF_DIR}/config.tmp.json\" -D \"${SB_CONF_DIR}\"\n"
+            "mv -f \"${SB_CONF_DIR}/config.tmp.json\" \"${SB_CONF_DIR}/config.json\"\n"
+            "chmod 600 \"${SB_CONF_DIR}/config.json\"\n"
+            "if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet sing-box 2>/dev/null; then\n"
+            "    systemctl restart sing-box\n"
+            "elif command -v rc-service >/dev/null 2>&1; then\n"
+            "    rc-service sing-box restart\n"
+            "fi\n",
+            encoding="utf-8",
+        )
+        os.chmod(hook, 0o755)
+    except Exception:
+        pass
+
+
+def _find_acme_sh() -> str | None:
+    """找本机 acme.sh：优先 ~/.acme.sh/acme.sh，其次 PATH。"""
+    cand = Path.home() / ".acme.sh" / "acme.sh"
+    if cand.is_file():
+        return str(cand)
+    found = shutil.which("acme.sh")
+    return found or None
+
+
+def _port80_occupied() -> bool:
+    """判 80 端口是否已被占用（Caddy/Nginx 等）：先试 bind，权限不足时退到 connect 探测。"""
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.bind(("0.0.0.0", 80))
+            return False
+        except OSError as exc:
+            if exc.errno == 98:  # EADDRINUSE
+                return True
+            # EACCES 等：无权 bind，改用 connect 探测
+        finally:
+            s.close()
+    except Exception:
+        pass
+    try:
+        c = socket.create_connection(("127.0.0.1", 80), timeout=2)
+        c.close()
+        return True
+    except Exception:
+        return False
+
+
+_CERT_ISSUE_JOBS: dict = {}
+_CERT_ISSUE_LOCK = threading.Lock()
+
+
+def start_cert_issue(domain: str, apply_nodes: list) -> tuple[bool, str]:
+    """启动一次证书自动签发（后台线程跑，立即返回 job_id）。已有任务进行中时拒绝。"""
+    ok, err = _valid_issue_domain(domain)
+    if not ok:
+        return False, err
+    d = domain.strip().lower()
+    with _CERT_ISSUE_LOCK:
+        for job in _CERT_ISSUE_JOBS.values():
+            if job.get("status") == "running":
+                return False, "已有证书签发任务进行中，请等它完成后再试"
+        job_id = secrets.token_hex(8)
+        _CERT_ISSUE_JOBS[job_id] = {"job_id": job_id, "status": "running", "domain": d,
+                                     "step": "准备", "message": "正在准备签发…", "detail": "",
+                                     "expires": None, "created_at": time.time()}
+    t = threading.Thread(target=_run_cert_issue, args=(job_id, d, list(apply_nodes or [])), daemon=True)
+    t.start()
+    return True, job_id
+
+
+def get_cert_issue_status(job_id: str) -> dict | None:
+    with _CERT_ISSUE_LOCK:
+        job = _CERT_ISSUE_JOBS.get(job_id or "")
+        return dict(job) if job else None
+
+
+def _cert_issue_fail(job_id: str, step: str, message: str, detail: str = "") -> None:
+    with _CERT_ISSUE_LOCK:
+        job = _CERT_ISSUE_JOBS.get(job_id)
+        if job:
+            job.update({"status": "failed", "step": step, "message": message, "detail": detail})
+
+
+def _cert_issue_step(job_id: str, step: str, message: str) -> None:
+    with _CERT_ISSUE_LOCK:
+        job = _CERT_ISSUE_JOBS.get(job_id)
+        if job:
+            job.update({"step": step, "message": message})
+
+
+def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
+    """后台签发流程：acme.sh 检查 → DNS 指向 → 80 端口 → --issue → --installcert → 应用到面板。
+    任何一步失败都不动现有证书（面板证书只在最后一步校验通过后才替换）。"""
+    try:
+        # ① acme.sh
+        _cert_issue_step(job_id, "检查 acme.sh", "正在检查本机 acme.sh…")
+        acme = _find_acme_sh()
+        if not acme:
+            _cert_issue_fail(job_id, "缺少 acme.sh",
+                             "本机未安装 acme.sh，无法自动签发",
+                             "安装方法（二选一）：① 终端执行 lgw 菜单 → 申请自有域名证书（会自动装 acme.sh）；"
+                             "② 终端执行 curl -fsSL https://get.acme.sh | sh 。装好后再点一次自动申请。")
+            return
+        # ② DNS 是否指到本机
+        _cert_issue_step(job_id, "检查域名解析", f"正在确认 {domain} 是否解析到本机…")
+        try:
+            resolved = socket.gethostbyname(domain)
+        except Exception:
+            _cert_issue_fail(job_id, "域名未解析",
+                             f"域名 {domain} 无法解析（DNS 未生效或域名不存在）",
+                             "请确认域名已添加 A 记录并指到本机公网 IP，等 DNS 生效（一般几分钟）后再试。")
+            return
+        pub = get_public_ip()
+        if pub and pub != "YOUR_SERVER_IP" and resolved != pub:
+            _cert_issue_fail(job_id, "域名未指到本机",
+                             f"域名 {domain} 解析到 {resolved}，与本机公网 IP {pub} 不一致",
+                             "请把该域名的 A 记录改成本机公网 IP，等 DNS 生效后再试。")
+            return
+        # ③ 80 端口：空闲走 standalone，被占走 webroot
+        _cert_issue_step(job_id, "检查 80 端口", "正在检查 80 端口是否空闲…")
+        occupied = _port80_occupied()
+        tls_dir = AGENT_BASE / "tls"
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        webroot = AGENT_BASE / "acme-webroot"
+        env = dict(os.environ)
+        env["HOME"] = str(Path.home())
+        issue_cmd = [acme, "--issue", "-d", domain, "-k", "ec-256", "--server", "letsencrypt"]
+        if occupied:
+            webroot.mkdir(parents=True, exist_ok=True)
+            issue_cmd += ["--webroot", str(webroot)]
+            _cert_issue_step(job_id, "签发中（webroot）",
+                             "80 端口已被占用（如 Caddy），改用 webroot 模式签发…")
+        else:
+            issue_cmd += ["--standalone"]
+            _cert_issue_step(job_id, "签发中（standalone）", "80 端口空闲，正在签发（约数十秒）…")
+        # ④ --issue（最长 5 分钟）
+        try:
+            r = subprocess.run(issue_cmd, capture_output=True, text=True, timeout=300, env=env)
+        except subprocess.TimeoutExpired:
+            _cert_issue_fail(job_id, "签发超时",
+                             "acme.sh 签发超过 5 分钟未返回，已终止；现有证书未动",
+                             "可能原因：Let's Encrypt 连接慢、80 端口被安全组拦截。请检查云安全组放行 TCP 80 后再试。")
+            return
+        if r.returncode != 0:
+            tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-12:]
+            hint = ""
+            joined = "\n".join(tail)
+            if "Timeout during connect" in joined or "Connection refused" in joined:
+                hint = "可能原因：Let's Encrypt 连不上本机 80 端口——云安全组未放行 TCP 80，或域名解析未生效。"
+            elif "Invalid response" in joined and occupied:
+                hint = ("可能原因：webroot 挑战文件没被 80 端口的服务 serve 出来。"
+                        "若用 Caddy，请在对应站点加：\n"
+                        "handle /.well-known/acme-challenge/* {\n"
+                        f"    root * {webroot}\n"
+                        "    file_server\n"
+                        "}\n"
+                        "然后 caddy reload，再重新申请。")
+            elif "too many certificates" in joined or "rateLimited" in joined:
+                hint = "可能原因：该域名近期签发次数超限（Let's Encrypt 限流），请稍后再试。"
+            elif "Verify error" in joined:
+                hint = "可能原因：域名验证失败，请确认域名 A 记录指到本机且 80 端口可从公网访问。"
+            _cert_issue_fail(job_id, "签发失败",
+                             "acme.sh 签发失败；现有证书未动" + (f"（{hint.splitlines()[0]}）" if hint else ""),
+                             (hint + "\n" if hint else "") + "acme.sh 输出（末尾）：\n" + "\n".join(tail))
+            return
+        # ⑤ --installcert 到 lgw-box tls 目录（与 shell 同款落点），并保证续期钩子存在
+        _cert_issue_step(job_id, "安装证书", "签发成功，正在安装证书到面板…")
+        _ensure_reload_cert_hook()
+        crt_p, key_p = tls_dir / f"{domain}.crt", tls_dir / f"{domain}.key"
+        try:
+            r = subprocess.run([acme, "--installcert", "-d", domain,
+                                "--fullchainpath", str(crt_p), "--keypath", str(key_p), "--ecc",
+                                "--reloadcmd", str(AGENT_BASE / "reload-cert.sh")],
+                               capture_output=True, text=True, timeout=60, env=env)
+        except subprocess.TimeoutExpired:
+            _cert_issue_fail(job_id, "安装超时", "安装证书超过 60 秒未返回；证书文件可能已签发，现有面板证书未动",
+                             "请到证书页用方式 A 填入已签发的证书路径重试，或重新申请。")
+            return
+        if r.returncode != 0 or not crt_p.is_file() or not key_p.is_file():
+            tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-8:]
+            _cert_issue_fail(job_id, "安装失败", "证书已签发但安装到 tls 目录失败；现有面板证书未动",
+                             "acme.sh --installcert 输出（末尾）：\n" + "\n".join(tail))
+            return
+        try:
+            os.chmod(key_p, 0o600)
+        except Exception:
+            pass
+        ok_c, info_c = _check_cert_key_pair(str(crt_p), str(key_p))
+        if not ok_c:
+            _cert_issue_fail(job_id, "安装失败", "新证书校验未通过；现有面板证书未动",
+                             info_c.get("error", ""))
+            return
+        # ⑥ 应用到面板（复用现有逻辑：配对校验 + 热加载 + 可选同步到节点）
+        _cert_issue_step(job_id, "应用到面板", "正在把新证书应用到面板…")
+        with _CONFIG_LOCK:
+            ok, msg = verify_and_apply_cert({"mode": "path", "cert_path": str(crt_p),
+                                             "key_path": str(key_p), "apply_nodes": apply_nodes})
+        if not ok:
+            _cert_issue_fail(job_id, "应用失败", f"新证书已签发到 {crt_p}，但应用到面板失败：{msg}",
+                             "面板仍用旧证书；可到证书页用方式 A 填入该路径手动应用。")
+            return
+        with _CERT_ISSUE_LOCK:
+            job = _CERT_ISSUE_JOBS.get(job_id)
+            if job:
+                job.update({"status": "done", "step": "完成",
+                            "message": f"已申请并应用：{domain}（到期 {info_c.get('expires', '-')}）",
+                            "detail": msg, "expires": info_c.get("expires")})
+        audit_log("cert-issue", f"域名 {domain} 自动签发并应用成功", "")
+    except Exception as exc:
+        _cert_issue_fail(job_id, "异常", f"签发过程出现异常：{exc}；现有证书未动", "")
+
+
 def _password_weak(pwd: str) -> str:
     """弱密码检查：返回弱的原因，强度足够返回 ''。"""
     if len(pwd) < 12:
@@ -488,6 +853,18 @@ def init_security(user: str = None, password: str = None, port: int = None, use_
             "port": effective_port,
             "use_https": saved_https if use_https is None else bool(use_https),
         }
+        # 第六批⑦：CLI 重置密码（--init-user/--init-pass）时保留旧 auth.json 里
+        # 本函数不负责的字段（sub_token、base_path 及将来新增的字段），否则重建
+        # 会清空订阅 token 与自定义访问路径，全部客户端订阅立即断线。只保留不在
+        # 新对象里的键，用户名/盐/密码哈希/secret_key/端口/模式一律以新值为准。
+        try:
+            _old_auth = json.loads(AUTH_FILE.read_text(encoding="utf-8")) if AUTH_FILE.is_file() else {}
+        except Exception:
+            _old_auth = {}
+        if isinstance(_old_auth, dict):
+            for _k, _v in _old_auth.items():
+                if _k not in auth_obj:
+                    auth_obj[_k] = _v
         AUTH_FILE.write_text(json.dumps(auth_obj, indent=2), encoding="utf-8")
         os.chmod(AUTH_FILE, 0o600)
         _scheme = "https" if auth_obj["use_https"] else "http"
@@ -573,7 +950,8 @@ def _valid_base_path(v: str):
 
 def set_panel_base_path(value: str) -> tuple[bool, str]:
     """改面板访问路径（第四批⑦）：只写 auth.json 的 base_path，不动账号密码与端口；
-    改完需 Caddy 同步改路径（面板不改 Caddy 配置），否则域名入口仍走旧路径。"""
+    改完 touch Caddy 看守标记，主机上的 caddy-watch（systemd path 单元 / 定时器）
+    检测到后自动同步 Caddy 路由；没装看守时仍需手动改 Caddy 配置。"""
     norm = _valid_base_path(value)
     if norm is None:
         return False, "访问路径无效：须以 / 开头、每段仅限字母/数字/点/下划线/连字符，且不能是 /api 或 /sub"
@@ -587,8 +965,17 @@ def set_panel_base_path(value: str) -> tuple[bool, str]:
         os.chmod(AUTH_FILE, 0o600)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
-    return True, ("已清除自定义访问路径，面板跟随当前访问地址"
-                  if not norm else f"面板访问路径已改为 {norm}，请同步改 Caddy 配置里的 location 路径并 reload，再用新路径访问")
+    # Caddy 看守触发：touch 标记文件即可，看守下轮同步 Caddy 路由；失败不影响本次改动。
+    try:
+        (PANEL_DIR / ".caddy-watch-trigger").touch(exist_ok=True)
+    except Exception:
+        pass
+    _watcher = (AGENT_BASE / "caddy-watch.conf").exists()
+    if not norm:
+        return True, "已清除自定义访问路径，面板跟随当前访问地址"
+    return True, (f"面板访问路径已改为 {norm}。"
+                  + ("Caddy 看守已安装，路由将自动同步（约 2 分钟内生效），请用新路径访问。"
+                     if _watcher else "请同步改 Caddy 配置里的 location 路径并 reload，再用新路径访问"))
 
 
 def set_panel_mode(use_https: bool) -> tuple[bool, str]:
@@ -848,6 +1235,11 @@ def set_panel_port(port) -> tuple[bool, str]:
         os.chmod(AUTH_FILE, 0o600)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
+    # Caddy 看守触发：端口变了，上游地址也要同步；touch 标记让看守下轮更新 Caddy 路由。
+    try:
+        (PANEL_DIR / ".caddy-watch-trigger").touch(exist_ok=True)
+    except Exception:
+        pass
     scheme = "https" if auth.get("use_https", True) else "http"
     # 先同步服务启动命令（无论服务当前是否在运行——服务文件存在就必须跟 auth.json 一致，
     # 否则服务停着时改端口、下次启动仍是旧端口，F25 分叉重现）
@@ -1225,8 +1617,11 @@ def get_base_users() -> list[tuple[str, str]]:
             try:
                 users = json.loads(jf.read_text(encoding="utf-8")).get("inbounds", [{}])[0].get("users", [])
                 if users:
+                    # 第六批①：去协议后缀取基名，不取首段（phone-1/phone-2 不能压成 phone）
+                    _, _sfx, _ = PROTO_SUFFIX_MAP.get(jf.name, ("", "", False))
                     return [
-                        ((u.get("name") or u.get("username") or "default").split("-", 1)[0], u.get("uuid") or u.get("password") or uuid_v4())
+                        (_strip_proto_suffix(u.get("name") or u.get("username") or "default", _sfx),
+                         u.get("uuid") or u.get("password") or uuid_v4())
                         for u in users
                     ]
             except Exception:
@@ -1870,6 +2265,7 @@ def build_sub_content(fmt: str) -> tuple[str, str, bytes]:
 _TRAFFIC_LOCK = threading.Lock()
 _TRAFFIC_STATE = {"ts": None, "up": 0, "down": 0, "total_up": 0, "total_down": 0,
                   "by_inbound": {}, "conn": {}, "core_total_up": 0, "core_total_down": 0,
+                  "prev_core_up": None, "prev_core_down": None,
                   "day_up": 0, "day_down": 0, "month_up": 0, "month_down": 0,
                   "day": "", "month": "", "_loaded": False}
 _TRAFFIC_FILE = PANEL_DIR / "traffic.json"
@@ -1977,12 +2373,14 @@ def traffic_snapshot() -> dict:
                 "error": f"clash_api 不可用：{exc}"}
     conns = []
     core_up = core_down = 0
+    conns_ok = False
     try:
         with _clash_get("/connections") as resp:
             cdoc = json.loads(resp.read().decode("utf-8", errors="ignore"))
         conns = cdoc.get("connections", []) or []
         core_up = int(cdoc.get("uploadTotal", 0) or 0)
         core_down = int(cdoc.get("downloadTotal", 0) or 0)
+        conns_ok = True
     except Exception:
         pass
     now = time.time()
@@ -2002,16 +2400,25 @@ def traffic_snapshot() -> dict:
             st["month"] = month
             st["month_up"] = 0
             st["month_down"] = 0
-        if st["ts"] is not None:
-            dt = max(0.0, now - st["ts"])
-            du = int(st["up"] * dt)
-            dd = int(st["down"] * dt)
-            st["total_up"] += du
-            st["total_down"] += dd
-            st["day_up"] += du
-            st["day_down"] += dd
-            st["month_up"] += du
-            st["month_down"] += dd
+        # 第六批⑤：累计改用 clash_api 核心累计量（uploadTotal/downloadTotal）的差值，
+        # 不再用“上一采样速率 × 时间间隔”。旧做法 dt 无上限：流量页一关就停采样，
+        # 几小时后再打开，第一采样把几小时前的旧速率 × 整个间隔全算进去（5MB/s × 8h
+        # 约 151GB 凭空流量）。核心累计量是 sing-box 自启动以来的真实总量，差值即
+        # 本次间隔内实际传输的字节，与间隔长短无关；sing-box 重启导致累计量归零时
+        # 差值为负，钳制为 0。/connections 取失败时不更新基线（本次记 0，下次成功
+        # 采样的差值会把中间的量补回来，不丢不重）。
+        if conns_ok:
+            if st.get("prev_core_up") is not None:
+                du = max(0, core_up - st["prev_core_up"])
+                dd = max(0, core_down - st["prev_core_down"])
+                st["total_up"] += du
+                st["total_down"] += dd
+                st["day_up"] += du
+                st["day_down"] += dd
+                st["month_up"] += du
+                st["month_down"] += dd
+            st["prev_core_up"] = core_up
+            st["prev_core_down"] = core_down
         st["ts"] = now
         st["up"] = up
         st["down"] = down
@@ -2556,9 +2963,10 @@ def _quick_deploy_node_impl(payload: dict) -> tuple[bool, str, dict]:
         if old_raw:
             try:
                 _old_doc = json.loads(old_raw.decode("utf-8"))
-                _have = {u["name"].split("-", 1)[0] for u in ss_users}
+                # 第六批①：去 -Shadowsocks_2022 后缀取基名，不取首段（phone-1/phone-2 不能压成 phone）
+                _have = {_strip_proto_suffix(u["name"], "Shadowsocks_2022") for u in ss_users}
                 for _u in _old_doc.get("inbounds", [{}])[0].get("users", []):
-                    _pfx = (_u.get("name") or "").split("-", 1)[0]
+                    _pfx = _strip_proto_suffix(_u.get("name") or "", "Shadowsocks_2022")
                     if _pfx and _pfx not in _have:
                         _k = _u.get("password", "")
                         ss_users.append({"name": f"{_pfx}-Shadowsocks_2022",
@@ -2637,6 +3045,30 @@ def delete_inbound_node(payload: dict) -> tuple[bool, str]:
     if target.parent != SB_FRAG_DIR.resolve() or not target.is_file():
         return False, "节点文件不存在"
 
+    # 第六批⑥：删节点前先读出入站标签，并找出引用它的中继。删节点后若 relays.json
+    # 里还留着这些中继，合并配置会留一条永不匹配的死规则（inbound 已不存在）。
+    # 先删引用中继再合并，合并出来的配置就干净；合并/重启失败时连同中继一起回滚。
+    try:
+        _tag = json.loads(target.read_text(encoding="utf-8")).get("inbounds", [{}])[0].get("tag", "")
+    except Exception:
+        _tag = ""
+    _relays_bak = None
+    _removed_relays = []
+    if _tag:
+        try:
+            _relays = _load_relays()
+            _removed_relays = [t for t, r in _relays.items() if r.get("inbound") == _tag]
+            if _removed_relays:
+                _relays_bak = dict(_relays)
+                for t in _removed_relays:
+                    del _relays[t]
+                _save_relays(_relays)
+        except Exception:
+            _relays_bak = None
+            _removed_relays = []
+    _relay_note = (f"，同时删掉了引用该节点的 {len(_removed_relays)} 个中继："
+                   f"{'、'.join('relay-' + t for t in _removed_relays)}") if _removed_relays else ""
+
     remaining = [f for f in SB_FRAG_DIR.glob("*inbounds.json") if f.name != fname]
     bak = target.read_bytes()
     target.unlink()
@@ -2644,18 +3076,22 @@ def delete_inbound_node(payload: dict) -> tuple[bool, str]:
     if not remaining:
         control_singbox("stop")
         SB_RUNTIME_JSON.unlink(missing_ok=True)
-        return True, f"已删除节点 [{fname}] 并停止 sing-box 服务"
+        return True, f"已删除节点 [{fname}] 并停止 sing-box 服务{_relay_note}"
 
     ok, msg = merge_and_validate()
     if not ok:
         target.write_bytes(bak)
+        if _relays_bak is not None:
+            _save_relays(_relays_bak)
         return False, f"删除后校验异常，已恢复：{msg}"
     ok_s, err_s = control_singbox("restart")
     if not ok_s:
-        # 重启失败：恢复节点文件，服务仍在跑旧配置，明确报错而不是报删除成功（#18）
+        # 重启失败：恢复节点文件与中继，服务仍在跑旧配置，明确报错而不是报删除成功（#18）
         target.write_bytes(bak)
+        if _relays_bak is not None:
+            _save_relays(_relays_bak)
         return False, f"节点文件已恢复：sing-box 重启失败（{err_s}），删除未生效，请检查配置或手动重启"
-    return True, f"已删除节点 [{fname}] 并平滑重启 sing-box"
+    return True, f"已删除节点 [{fname}] 并平滑重启 sing-box{_relay_note}"
 
 
 def _panel_cert_is_self_signed() -> bool:
@@ -2829,11 +3265,15 @@ def collect_dashboard(pub: str = "") -> dict:
                 sec = "reality" if tls.get("reality", {}).get("enabled") else ("tls" if tls.get("enabled") else "none")
                 users = []
                 # 第四批②：SS2022 旧分片单 password、无 users[] 时合成一条 default 用户显示
+                # 第六批①：prefix 去协议后缀取基名，不取首段（phone-1-Trojan_TLS → phone-1，
+                # 合成用户 default-Shadowsocks_2022 → default）；删用户按此 prefix 匹配，
+                # 删 phone-1 不动 phone-2/phone-10，确认框也显示 [phone-1]
+                _, _sfx, _ = PROTO_SUFFIX_MAP.get(jf.name, ("", "", False))
                 for u in _inbound_users(jf.name, ib):
                     uname = u.get("name") or u.get("username") or "default"
                     users.append({
                         "name": uname,
-                        "prefix": uname.split("-", 1)[0],
+                        "prefix": _strip_proto_suffix(uname, _sfx),
                         "credential": u.get("uuid") or u.get("password") or "",
                         "uri": build_uri(ib, u, pub_ip),
                     })
@@ -3064,6 +3504,10 @@ def mutate_users(action: str, payload: dict) -> tuple[bool, str]:
             return True, f"已添加用户 {name}（{added} 个节点）{scope_note}，已同步并平滑重启 sing-box！"
         if action == "rotate":
             scope_note = "全部协议" if scope == "all" else scope
+            # 第六批⑧-3：多协议轮换时不单列第一个凭据（各协议新凭据不同，单列会误导
+            # 用户以为该凭据通用）；只轮换了一个协议时仍可直接显示新凭据
+            if len(rotated) > 1:
+                return True, f"已为用户 {pfx or cred} 在[{', '.join(rotated)}]轮换密钥（{scope_note}），各协议新凭据不同，请到节点列表或订阅页分别复制，旧链接已失效。"
             return True, f"已为用户 {pfx or cred} 在[{', '.join(rotated)}]轮换密钥（{scope_note}），新凭据：{new_creds[0] if new_creds else ''}，旧链接已失效，请重新复制订阅。"
         scope_note = "" if scope == "all" else f"（仅 {scope}）"
         return True, f"已删除用户 {pfx}（{deleted} 个节点）{scope_note}，已同步并平滑重启 sing-box！"
@@ -3091,7 +3535,9 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 .node-head{flex-wrap:nowrap;}
 .node-head>div:first-child{min-width:0;}
 .node-head .node-btns{flex:none;flex-wrap:nowrap;}
-@media (max-width:820px){.node-head{flex-wrap:wrap;}}
+/* 第六批⑨：≤820px 时只恢复 .node-head 换行不够，.node-btns 自身仍 nowrap，
+   320–375px 视口下三个按钮（约 298px）会溢出；媒体查询里也让按钮组换行 */
+@media (max-width:820px){.node-head{flex-wrap:wrap;}.node-head .node-btns{flex-wrap:wrap;}}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;}
 .guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;margin-top:14px;}
 .guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;}
@@ -3315,8 +3761,25 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       </div>
       <div class="guide-grid" style="margin-top:12px;">
         <div class="guide-box">
+          <h3>自动申请证书（填域名，一键签发并应用）</h3>
+          <p style="margin-bottom:8px;">填一个已解析到本机的域名，面板自动用 acme.sh 向 Let's Encrypt 申请（单域名 HTTP-01）：</p>
+          <div style="display:flex;flex-direction:column;gap:8px;">
+            <label class="fld"><span class="fld-t">域名（须已解析到本机）</span><input id="issueDomainIn" placeholder="域名，如 sub.example.com"></label>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+              <button class="b-pri" data-act="issue-cert" id="issueCertBtn">自动申请并应用</button>
+              <span id="issueStatus" style="font-size:12px;color:var(--sub);"></span>
+            </div>
+            <div style="font-size:12px;color:var(--sub);line-height:1.7;">要求：域名 A 记录已指到本机公网 IP；云安全组放行 TCP 80；本机已装 acme.sh（未装时点按钮会提示安装方法）。80 端口空闲时用 standalone，80 被 Caddy 等占用时改用 webroot（挑战文件写到 /etc/lgw-box/acme-webroot，需 80 端口的服务能 serve 该目录，否则签发会失败并给出 Caddy 配置）。通配符证书（*.example.com）不能走 HTTP-01，请用终端 lgw 菜单 → 申请自有域名证书 → Cloudflare DNS API 验证。签发失败不改动现有证书。</div>
+          </div>
+        </div>
+        <div class="guide-box">
           <h3>方式 A：填写服务器已有证书文件路径</h3>
           <p style="margin-bottom:8px;">适合已通过 <code>lgw</code> 菜单、acme.sh 或 1Panel 签好证书的用户：</p>
+          <div id="discoverBox" class="hidden" style="margin-bottom:8px;">
+            <label class="fld"><span class="fld-t">已发现的证书（自动填入，可切换）</span><select id="discoverSel" style="background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"></select></label>
+            <div id="discoverNote" style="font-size:12px;color:var(--sub);margin-top:4px;line-height:1.7;"></div>
+          </div>
+          <div id="discoverEmpty" class="hidden" style="font-size:12px;color:var(--sub);margin-bottom:8px;">未发现已签发证书，请用上面的自动申请，或手动填写下方路径。</div>
           <div style="display:flex;flex-direction:column;gap:8px;">
             <label class="fld"><span class="fld-t">证书公钥路径（服务器已有文件）</span><input id="certPathIn" placeholder="证书公钥路径，如 /etc/lgw-box/tls/sub.example.com.crt"></label>
             <label class="fld"><span class="fld-t">证书私钥路径（服务器已有文件）</span><input id="keyPathIn" placeholder="证书私钥路径，如 /etc/lgw-box/tls/sub.example.com.key"></label>
@@ -3360,7 +3823,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <button class="b-sec" data-act="rotate-user">轮换密钥</button>
       </div>
     </div>
-    <div id="scopeHint" style="font-size:12px;color:var(--sub);margin-top:8px;">将添加到：全部协议</div>
+    <div id="scopeHint" style="font-size:12px;color:var(--sub);margin-top:8px;">作用范围：全部协议</div>
     <div style="font-size:12px;color:var(--sub);margin-top:4px;">分协议轮换指引：先更新客户端到最新订阅，再按协议逐个轮换；轮换后旧凭据立即失效，对应协议的客户端要重新导入新链接。不要多个协议同时轮换，以免分不清哪个客户端还没更新。</div>
   </div>
   <div class="card">
@@ -3423,7 +3886,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   </div>
   <div class="card">
     <strong style="font-size:15px;">面板访问路径（自定义子路径）</strong>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前路径：<code id="setBasePathCur">-</code>；留空 = 跟随当前访问地址（默认，不破坏现有部署）。改完后反代（Caddy）也要同步改路径：Caddy 里 location 路径改成新路径并指向面板端口，再 reload，否则域名入口仍走旧路径。</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前路径：<code id="setBasePathCur">-</code>；留空 = 跟随当前访问地址（默认，不破坏现有部署）。改完后反代（Caddy）也要同步改路径：若装了 Caddy 看守会自动同步（约 2 分钟内生效）；没装看守时，Caddy 里 location 路径改成新路径并指向面板端口，再 reload，否则域名入口仍走旧路径。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">访问路径（留空清除，如 /mypanel）</span><input id="setBasePathIn" placeholder="访问路径，如 /mypanel" style="width:220px;"></label>
       <button class="b-pri" data-act="set-base-path">保存访问路径</button>
@@ -3523,7 +3986,11 @@ async function applyCertPath(){
   const cert_path=document.getElementById('certPathIn').value.trim();
   const key_path=document.getElementById('keyPathIn').value.trim();
   if(!cert_path||!key_path)return msg('请完整填写证书与私钥的服务器绝对路径');
-  const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'path',cert_path,key_path,apply_nodes:selectedCertNodes()})});
+  // 第六批⑧：换证书是高风险操作，加确认框（影响对象、断连影响、回退方法）
+  const _nodes=selectedCertNodes();
+  const _nodeNote=_nodes.length?('并应用到节点 ['+_nodes.join('、')+']，这些节点的 TLS 证书也会更换，客户端需重新导入；'):'（未勾选应用到节点，只换面板证书）；';
+  if(!confirm('确定用服务器上的证书文件替换面板证书吗？影响：面板证书立即热加载生效，浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
+  const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'path',cert_path,key_path,apply_nodes:_nodes})});
   msg(r.message||r.error);
   if(r.ok)refresh();
 }
@@ -3531,7 +3998,11 @@ async function applyCertPem(){
   const cert_pem=document.getElementById('certPemIn').value.trim();
   const key_pem=document.getElementById('keyPemIn').value.trim();
   if(!cert_pem||!key_pem)return msg('请先选择文件或粘贴完整的证书与私钥 PEM 内容');
-  const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'pem',cert_pem,key_pem,apply_nodes:selectedCertNodes()})});
+  // 第六批⑧：换证书是高风险操作，加确认框（影响对象、断连影响、回退方法）
+  const _nodes=selectedCertNodes();
+  const _nodeNote=_nodes.length?('并应用到节点 ['+_nodes.join('、')+']，这些节点的 TLS 证书也会更换，客户端需重新导入；'):'（未勾选应用到节点，只换面板证书）；';
+  if(!confirm('确定用粘贴/上传的证书替换面板证书吗？影响：面板证书立即热加载生效，浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
+  const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'pem',cert_pem,key_pem,apply_nodes:_nodes})});
   msg(r.message||r.error);
   if(r.ok){document.getElementById('certPemIn').value='';document.getElementById('keyPemIn').value='';refresh();}
 }
@@ -3540,6 +4011,74 @@ async function resetSelfCert(){
   const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'reset_self'})});
   msg(r.message||r.error);
   if(r.ok)refresh();
+}
+// 证书自动申请：POST 启动后台任务，前端每 2 秒轮询状态直到完成/失败
+async function issueCert(){
+  const domain=document.getElementById('issueDomainIn').value.trim();
+  if(!domain)return msg('请先填写要申请证书的域名');
+  const btn=document.getElementById('issueCertBtn');
+  const st=document.getElementById('issueStatus');
+  btn.disabled=true;
+  st.textContent='正在启动签发任务…';
+  let jobId='';
+  try{
+    const r=await req('/api/cert/issue',{method:'POST',body:JSON.stringify({domain,apply_nodes:selectedCertNodes()})});
+    if(!r.ok){msg(r.error||'启动失败');st.textContent=r.error||'启动失败';btn.disabled=false;return;}
+    jobId=r.job_id;
+    const t0=Date.now();
+    while(Date.now()-t0<360000){
+      await new Promise(res=>setTimeout(res,2000));
+      let s;
+      try{s=await req('/api/cert/issue/status?job_id='+encodeURIComponent(jobId));}
+      catch(e){st.textContent='轮询状态失败（网络错误），请稍后刷新页面查看证书是否已更换';btn.disabled=false;return;}
+      if(!s.ok){st.textContent=s.error||'查询任务失败';btn.disabled=false;return;}
+      st.textContent='['+s.step+'] '+s.message;
+      if(s.status==='done'){msg(s.message);if(s.detail)msg(s.detail);st.textContent='✅ '+s.message;btn.disabled=false;refresh();return;}
+      if(s.status==='failed'){msg(s.message);st.textContent='❌ '+s.message+(s.detail?'\n'+s.detail:'');btn.disabled=false;return;}
+    }
+    st.textContent='签发超过 6 分钟仍未完成，请刷新页面查看证书是否已更换';
+  }catch(e){
+    st.textContent='请求失败：'+e.message;
+  }
+  btn.disabled=false;
+}
+// 方式 A 自动发现：打开证书页时调用，找到证书就自动填入两个路径框
+async function discoverCerts(){
+  const box=document.getElementById('discoverBox');
+  const empty=document.getElementById('discoverEmpty');
+  const sel=document.getElementById('discoverSel');
+  const note=document.getElementById('discoverNote');
+  const cpIn=document.getElementById('certPathIn');
+  const kpIn=document.getElementById('keyPathIn');
+  let list=[];
+  try{
+    const r=await req('/api/cert/discover');
+    list=(r&&r.certs)||[];
+  }catch(e){return;}
+  if(!list.length){box.classList.add('hidden');empty.classList.remove('hidden');return;}
+  empty.classList.add('hidden');
+  box.classList.remove('hidden');
+  sel.innerHTML=list.map((c,i)=>'<option value="'+i+'">'+esc(c.domain)+'（到期 '+esc(c.expires)+'，'+esc(c.source)+'）</option>').join('');
+  const fill=i=>{
+    const c=list[i];if(!c)return;
+    cpIn.value=c.cert_path;kpIn.value=c.key_path;
+    note.textContent='来源：'+c.source+'；到期：'+c.expires+(c.days_left!==null&&c.days_left!==undefined?'（剩余 '+c.days_left+' 天）':'')+'；可手动改路径，仍点“校验并应用路径证书”生效。';
+  };
+  sel.onchange=()=>fill(Number(sel.value));
+  // 优先与当前面板证书主体或已填域名匹配，其次按到期日最远（后端已按到期日排过序）
+  let best=0;
+  const cur=(document.getElementById('cSubj').textContent||'').replace(/^CN\s*=\s*/,'').trim();
+  const typed=(document.getElementById('issueDomainIn').value||'').trim();
+  const pref=[typed,cur];
+  for(const p of pref){
+    if(!p)continue;
+    const idx=list.findIndex(c=>(c.domains||[]).includes(p)||c.domain===p);
+    if(idx>=0){best=idx;break;}
+  }
+  sel.value=String(best);
+  // 只在两个输入框都为空时自动填入，不覆盖用户已填内容
+  if(!cpIn.value.trim()&&!kpIn.value.trim())fill(best);
+  else note.textContent='已发现 '+list.length+' 张证书（见下拉框）；下方路径框已有内容，未自动覆盖，切换下拉框可改填。';
 }
 async function quickCreate(proto, force){
   msg('正在部署节点（首次若未安装 sing-box 会自动拉取官方核心，约需 3~10 秒）...');
@@ -3565,7 +4104,10 @@ async function quickCreate(proto, force){
   if(r.ok)refresh();
 }
 async function delNode(file,tag){
-  if(!confirm('确定删除整个协议节点 ['+tag+'] ('+file+') 吗？影响：该节点全部用户立即断线，其订阅链接失效，且删除不可撤销（面板不保留节点备份）。恢复：删错了只能重新部署同协议节点、重新加用户、重新发订阅；确认前请先在订阅页保存好链接。'))return;
+  // 第六批⑥：该节点被中继引用时确认框写明，删节点会一并删掉这些中继（后端也做清理，不留死规则）
+  const _refs=(window._relays||[]).filter(r=>r.inbound===tag).map(r=>'relay-'+r.tag);
+  const _refNote=_refs.length?('该节点正被中继 '+_refs.join('、')+' 引用，删除后这些中继会一并删除（对应入站恢复直连）。'):'';
+  if(!confirm('确定删除整个协议节点 ['+tag+'] ('+file+') 吗？'+_refNote+'影响：该节点全部用户立即断线，其订阅链接失效，且删除不可撤销（面板不保留节点备份）。恢复：删错了只能重新部署同协议节点、重新加用户、重新发订阅；确认前请先在订阅页保存好链接。'))return;
   const r=await req('/api/nodes/delete',{method:'POST',body:JSON.stringify({file})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3640,6 +4182,8 @@ async function refresh(){
     if(curRl&&[...rlSel.options].some(o=>o.value===curRl))rlSel.value=curRl;
     const rlBox=document.getElementById('relayList');
     const relays=d.relays||[];
+    // 第六批⑥：删节点确认框要提示引用该节点的中继，refresh 时把中继列表存到 window 供 delNode 用
+    window._relays=relays;
     rlBox.innerHTML=relays.length?relays.map(rl=>`
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;padding:8px 0;border-bottom:1px solid var(--border);font-size:13px;">
         <strong>relay-${esc(rl.tag)}</strong>
@@ -3724,7 +4268,11 @@ async function rotateUser(){
   const name=document.getElementById('gName').value.trim();
   const scope=document.getElementById('gScope').value;
   if(!name)return msg('请先填写要轮换密钥的用户名（如 phone）');
-  if(!confirm('确定为用户 ['+name+'] 在'+(scope==='all'?'全部协议':scope)+'轮换密钥吗？影响：旧链接立即失效，该用户在所选范围内的节点上会断线。恢复：轮换前请先确认客户端已更新到最新订阅；轮换后在节点列表或订阅页复制该用户的新链接重新导入；旧密钥无法找回。'))return;
+  // 第六批⑦-2：scope 非 all 时在协议名前加空格（“在Reality_Vision”→“在 Reality_Vision”）
+  // 第六批⑧-1：scope=all 是多协议同时轮换，确认框追加提醒（指引说“不要多个协议同时轮换”）
+  const _scopeTxt=scope==='all'?'全部协议':' '+scope;
+  const _multiWarn=scope==='all'?'注意：这是多协议同时轮换，该用户在全部协议上的旧链接会同时失效；若只想轮换单个协议，请先在上方把作用范围改成对应协议。':'';
+  if(!confirm('确定为用户 ['+name+'] 在'+_scopeTxt+'轮换密钥吗？'+_multiWarn+'影响：旧链接立即失效，该用户在所选范围内的节点上会断线。恢复：轮换前请先确认客户端已更新到最新订阅；轮换后在节点列表或订阅页复制该用户的新链接重新导入；旧密钥无法找回。'))return;
   const r=await req('/api/users/rotate',{method:'POST',body:JSON.stringify({prefix:name,scope})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3852,6 +4400,11 @@ async function delRelay(tag){
   if(r.ok)refresh();
 }
 async function toggleRelay(tag,enabled){
+  // 第六批⑧：开关中继是高风险操作，加确认框（影响对象、断连影响、回退方法）
+  const _act=enabled?'启用':'停用';
+  const _eff=enabled?'对应入站的流量立即改经落地机出站，原直连断开、按新路径重连。':'对应入站立即恢复直连，不再经落地机出站，现有连接会断开重连。';
+  const _back=enabled?'点一下“停用”即可恢复直连。':'点一下“启用”即可恢复中继。';
+  if(!confirm('确定'+_act+'中继 relay-'+tag+' 吗？影响：'+_eff+'恢复：'+_back))return;
   const r=await req('/api/relay/toggle',{method:'POST',body:JSON.stringify({tag,enabled})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3887,11 +4440,21 @@ async function submitEdit(){
   if(up)fields.up_mbps=up;
   if(pwd)fields.password=pwd;
   if(!Object.keys(fields).length)return msg('没有要改的字段');
+  // 第六批⑧：改节点是高风险操作，加确认框（影响对象、断连影响、回退方法）
+  const _chg=[];
+  if(port)_chg.push('端口改为 '+port);
+  if(sni)_chg.push('SNI 改为 '+sni);
+  if(down)_chg.push('下行带宽改为 '+down);
+  if(up)_chg.push('上行带宽改为 '+up);
+  if(pwd)_chg.push('密码改为新值（旧密码立即失效）');
+  if(!confirm('确定保存对节点 ['+_editFile+'] 的修改吗？改动：'+_chg.join('、')+'。影响：保存后 sing-box 会重启，节点短暂中断、客户端需重连；改端口后旧端口立即失效，订阅链接里的端口也会变。恢复：改错了重新打开编辑框改回来即可；改密码后需在订阅页复制新链接重新发给客户端。'))return;
   const r=await req('/api/node/edit',{method:'POST',body:JSON.stringify({file:_editFile,fields})});
   msg(r.message||r.error);
   if(r.ok){closeEdit();refresh();}
 }
 async function restartSvc(){
+  // 第六批⑧：重启服务是高风险操作，加确认框（影响对象、断连影响、回退方法）
+  if(!confirm('确定重启 sing-box 服务吗？影响：全部节点短暂中断数秒，客户端自动重连；重启期间订阅链接与面板不受影响。恢复：重启失败时面板会提示，服务仍在跑旧配置，可再次点重启，或 SSH 进服务器执行 systemctl status sing-box 查看。'))return;
   const r=await req('/api/service/restart',{method:'POST'});
   msg(r.message||r.error);
   setTimeout(refresh,800);
@@ -3918,6 +4481,7 @@ function showPage(page){
   window._curPage=page;
   if(page==='settings')loadSettings();
   if(page==='traffic')refreshTraffic();
+  if(page==='cert')discoverCerts();
 }
 function showSub(sub){
   const grp=sub.split('-')[0];
@@ -3947,7 +4511,7 @@ async function loadSettings(){
 async function setBasePath(){
   const v=document.getElementById('setBasePathIn').value.trim();
   const show=v||'（清除，跟随当前访问地址）';
-  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。注意：若经 Caddy 反代域名访问，改完必须同步改 Caddy 配置里的 location 路径并 reload，否则域名入口仍走旧路径。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
+  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。注意：若装了 Caddy 看守，路由会自动同步；没装看守时，改完必须同步改 Caddy 配置里的 location 路径并 reload，否则域名入口仍走旧路径。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
   const r=await req('/api/settings/base_path',{method:'POST',body:JSON.stringify({base_path:v})});
   msg(r.message||r.error);
   if(r.ok){
@@ -3979,7 +4543,9 @@ async function changePassword(){
   const newUser=document.getElementById('pwUser').value.trim();
   if(!oldPw||!newPw||!newPw2)return msg('请完整填写旧密码与两次新密码');
   if(newPw!==newPw2)return msg('两次新密码不一致');
-  if(!confirm('确定修改密码吗？影响：旧密码与当前会话立即失效，需用新密码重新登录。恢复：万一忘了新密码，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 3 重置面板管理员用户名与密码，可直接重设（无需旧密码）。'))return;
+  // 第六批⑦-1：填了新用户名时确认框写明会同时改用户名（后端会改用户名，旧文案只说改密码）
+  const _userNote=newUser?('用户名将改为 ['+newUser+']，'):'';
+  if(!confirm('确定修改密码吗？'+_userNote+'影响：旧密码与当前会话立即失效，需用新密码重新登录。恢复：万一忘了新密码，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 3 重置面板管理员用户名与密码，可直接重设（无需旧密码）。'))return;
   const r=await req('/api/password/change',{method:'POST',body:JSON.stringify({old_password:oldPw,new_password:newPw,new_username:newUser||undefined})});
   msg(r.message||r.error);
   if(r.ok){
@@ -3998,15 +4564,17 @@ function maskCred(c){
 }
 function updateScopeHint(){
   // CUE §3：表单上明确显示影响范围
+  // 第六批⑧-2：同一 gScope 下拉同时驱动新增/轮换/删除，提示改中性“作用范围”，
+  // 不再写“将添加到”（点轮换/删除时用词误导）
   const sel=document.getElementById('gScope');
   const el=document.getElementById('scopeHint');
   if(!sel||!el)return;
   const scope=sel.value||'all';
   if(scope==='all'){
     const tags=[...sel.options].filter(o=>o.value!=='all').map(o=>o.value);
-    el.textContent='将添加到：全部协议'+(tags.length?'（'+tags.join('、')+'）':'（暂无节点）')+'，所有节点都会多出该用户';
+    el.textContent='作用范围：全部协议'+(tags.length?'（'+tags.join('、')+'）':'（暂无节点）')+'，新增/轮换/删除都会同步到所有节点';
   }else{
-    el.textContent='将添加到：'+scope+'（仅此协议，其他协议不受影响）';
+    el.textContent='作用范围：'+scope+'（仅此协议，其他协议不受影响）';
   }
 }
 function focusAddUser(tag){
@@ -4034,6 +4602,7 @@ document.addEventListener('click', async e=>{
   else if(act==='apply-cert-path')applyCertPath();
   else if(act==='apply-cert-pem')applyCertPem();
   else if(act==='reset-self-cert')resetSelfCert();
+  else if(act==='issue-cert')issueCert();
   else if(act==='quick-create')quickCreate(el.dataset.proto);
   else if(act==='add-user')addGlobalUser();
   else if(act==='rotate-user')rotateUser();
@@ -4239,6 +4808,18 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 return self.reply_json(400, {"ok": False, "error": str(exc)})
             return self.reply_json(200, {"ok": True, "svg": svg})
+        if self.path == "/api/cert/discover":
+            if not self.authed():
+                return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
+            return self.reply_json(200, {"ok": True, "certs": discover_certs()})
+        if self.path.startswith("/api/cert/issue/status"):
+            if not self.authed():
+                return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            job = get_cert_issue_status((qs.get("job_id") or [""])[0])
+            if not job:
+                return self.reply_json(404, {"ok": False, "error": "任务不存在或已清理"})
+            return self.reply_json(200, {"ok": True, **job})
         self.reply_json(404, {"ok": False, "error": "Not Found"})
 
     def do_POST(self):
@@ -4361,6 +4942,14 @@ class Handler(BaseHTTPRequestHandler):
                 ok, msg = verify_and_apply_cert(b)
             audit_log("cert-update", f"mode={b.get('mode')} ok={ok}: {msg}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/cert/issue":
+            b = self.body_json()
+            ok, res = start_cert_issue(b.get("domain", ""), b.get("apply_nodes") or [])
+            if ok:
+                audit_log("cert-issue-start", f"域名 {b.get('domain', '')} 开始自动签发", ip)
+                return self.reply_json(200, {"ok": True, "job_id": res, "message": "签发任务已启动"})
+            return self.reply_json(400, {"ok": False, "error": res})
 
         if self.path == "/api/nodes/quick_create":
             b = self.body_json()
