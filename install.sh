@@ -104,30 +104,20 @@ if [[ -f "${INSTALL_HOME}/.first-run" ]]; then
     if ! compgen -G "${SB_FRAG_DIR}/"*inbounds.json >/dev/null 2>&1; then
         echo ""
         msg_ok "安装完成！接下来推荐这样上手："
-        echo "  1) 选 2 部署 VLESS + Reality（免域名主力，日常自用首选）"
+        echo "  1) 选 2 一键部署协议 → 选 1 一键全装六协议（免域名主力 + 跨洋提速一次到位）"
         echo "  2) 选 1 安装网页管理面板（手机可视化管理）"
-        echo "  3) 选 3 部署 Hysteria2（跨洋提速，晚高峰更稳）"
+        echo "  3) 只想装一个协议：选 2 → 选 2 装 Reality，或选 3 装 Hysteria2"
     fi
 fi
 
 main_menu() {
-    # 版本显示：优先读仓库 VERSION 文件（语义版本，如 1.0.0），再拼 commit sha；
-    # VERSION 缺失时退回 .version 的 sha；两者都没有才显示“未知”。
-    # （只靠 .version 的 sha 时，GitHub API 取不到 sha 就会写 unknown，老机器也根本没有 .version。）
-    local cur_ver="未知" _sha=""
+    # 版本显示：只显示 VERSION 文件的语义版本（如 1.1.0），不拼 sha；
+    # VERSION 缺失时显示“未知”。
+    # （.version 仍由更新脚本写，用于比对 sha 判断是否最新，只是菜单不显示它。）
+    local cur_ver="未知"
     if [[ -f "${INSTALL_HOME}/VERSION" ]]; then
         cur_ver="$(head -n 1 "${INSTALL_HOME}/VERSION" 2>/dev/null | tr -d ' \t\r\n')"
         [[ -n "${cur_ver}" ]] || cur_ver="未知"
-    fi
-    if [[ -f "${INSTALL_HOME}/.version" ]]; then
-        _sha="$(awk '{print $1}' "${INSTALL_HOME}/.version" 2>/dev/null | cut -c1-7)"
-        if [[ -n "${_sha}" && "${_sha}" != "unknown" ]]; then
-            if [[ "${cur_ver}" != "未知" ]]; then
-                cur_ver="${cur_ver} (${_sha})"
-            else
-                cur_ver="${_sha}"
-            fi
-        fi
     fi
     while true; do
         local sb_st="未运行" panel_st="未启用"
@@ -138,33 +128,31 @@ main_menu() {
         echo -e "\033[1;36m lgw-box · sing-box 轻量管理套件 (CLI 终端与 HTTPS 网页双端互通)\033[0m"
         echo -e "\033[32m 快捷命令: [lgw]  |  版本: ${cur_ver}  |  sing-box: [${sb_st}]  |  网页面板: [${panel_st}]\033[0m"
         echo -e "\033[31m--------------------------------------------------------------\033[0m"
-        echo -e " 小白提示：日常自用无需买域名！直接装 [2. Reality] 即可稳用；"
-        echo -e " 跨洋高延迟线路可加装 [3. Hysteria2]；喜欢网页可视化直接装 [1]。"
+        echo -e " 小白提示：日常自用无需买域名！选 [2. 一键部署协议] → 选 1 全装六协议即可稳用；"
+        echo -e " 只想装一个也行（选 2 装 Reality、选 3 装 Hysteria2）；喜欢网页可视化直接装 [1]。"
         echo -e "\033[31m==============================================================\033[0m"
         echo -e "\033[32m 1. [网页管理面板] 安装 / 管理 HTTP/HTTPS 网页控制台 (含一键建节点 & 自定义证书)\033[0m"
-        echo -e "\033[33m 2. [默认主力推荐] 一键部署 VLESS + Reality + Vision (免域名、在常见检测下抗封锁较好)\033[0m"
-        echo -e "\033[33m 3. [跨洋高速档位] 一键部署 Hysteria2 速度档 (免域名可用/UDP抗丢包满速)\033[0m"
-        echo -e "\033[33m 4. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS / Shadowsocks 2022 或删除单个节点\033[0m"
-        echo -e "\033[33m 5. [用户与订阅]   查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅\033[0m"
-        echo -e "\033[33m 6. [网络内核调优] 一键开启 BBR + FQ 并放大 32MB TCP/UDP 缓冲区\033[0m"
-        echo -e "\033[33m 7. [证书与分流]   申请域名证书 / Socks5 落地分流 / 端口跳跃 / 屏蔽 BT\033[0m"
-        echo -e "\033[33m 8. [运维与指南]   新手选型必读 / 升级核心 / 更新脚本 / 彻底卸载\033[0m"
-        echo -e "\033[33m 9. [节点编辑]     修改已部署节点的端口 / SNI / 带宽（不断流）\033[0m"
+        echo -e "\033[33m 2. [一键部署协议] 一键全装六协议 / 只装 VLESS + Reality / 只装 Hysteria2\033[0m"
+        echo -e "\033[33m 3. [扩展协议管理] 部署 TUIC v5 / Trojan / AnyTLS / Shadowsocks 2022 或删除单个节点\033[0m"
+        echo -e "\033[33m 4. [用户与订阅]   查看分享链接 / 全节点增删用户 / 导出 Base64 聚合订阅\033[0m"
+        echo -e "\033[33m 5. [网络内核调优] 一键开启 BBR + FQ 并放大 32MB TCP/UDP 缓冲区\033[0m"
+        echo -e "\033[33m 6. [证书与分流]   申请域名证书 / Socks5 落地分流 / 端口跳跃 / 屏蔽 BT\033[0m"
+        echo -e "\033[33m 7. [运维与指南]   新手选型必读 / 升级核心 / 更新脚本 / 彻底卸载\033[0m"
+        echo -e "\033[33m 8. [节点编辑]     修改已部署节点的端口 / SNI / 带宽（不断流）\033[0m"
         echo -e "\033[33m 0. 退出\033[0m"
         echo -e "\033[31m==============================================================\033[0m"
         # B5（华为云部署实测 T20261129-031）：stdin 遇 EOF 时 read 返回非零，
         # 不加判断会在 while true 里无限刷菜单；直接干净退出。
-        read -r -p "请选择 [0-9]: " opt || { echo; msg_info "输入已结束，退出。"; exit 0; }
+        read -r -p "请选择 [0-8]: " opt || { echo; msg_info "输入已结束，退出。"; exit 0; }
         # 菜单动作加 || true：set -e 下某个动作失败只回菜单，不直接杀掉整个 CLI（#4）
         case "${opt}" in
             1) manage_panel_menu || true ;;
-            2) deploy_reality_cli || true ;;
-            3) deploy_hysteria2_cli || true ;;
-            4) deploy_extra_protocols_cli || true ;;
-            5) manage_users_cli || true ;;
-            6) apply_bbr_and_buffers || true ;;
-            7) manage_routing_security_cli || true ;;
-            8)
+            2) deploy_protocols_menu || true ;;
+            3) deploy_extra_protocols_cli || true ;;
+            4) manage_users_cli || true ;;
+            5) apply_bbr_and_buffers || true ;;
+            6) manage_routing_security_cli || true ;;
+            7)
                 echo " 1) 新手选型与域名必读指南   2) 升级 sing-box 核心   3) 查看运行日志   4) 在线更新 lgw-box   5) 彻底卸载"
                 # B5 同上：子菜单 read 遇 EOF 也直接退出，不回主菜单再刷一次
                 read -r -p "请选择 [1-5]: " m_sub || { echo; msg_info "输入已结束，退出。"; exit 0; }
@@ -176,11 +164,28 @@ main_menu() {
                     5) uninstall_all_lgw_box || true ;;
                 esac
                 ;;
-            9) edit_node_cli || true ;;
+            8) edit_node_cli || true ;;
             0) exit 0 ;;
             *) msg_err "输入无效，请重新输入" ;;
         esac
     done
+}
+
+# 一键部署协议子菜单（主菜单 2）：1 全装六协议，2 只装 Reality，3 只装 Hysteria2
+deploy_protocols_menu() {
+    echo " 1) 一键部署全部协议（6 协议一次装完，回车即默认）"
+    echo " 2) [默认主力推荐] 一键部署 VLESS + Reality + Vision（免域名、在常见检测下抗封锁较好）"
+    echo " 3) [跨洋高速档位] 一键部署 Hysteria2 速度档（免域名可用/UDP抗丢包满速）"
+    echo " 0) 返回主菜单"
+    # B5 同上：子菜单 read 遇 EOF 也直接退出，不回主菜单再刷一次
+    read -r -p "请选择 [0-3]: " d_opt || { echo; msg_info "输入已结束，退出。"; exit 0; }
+    case "${d_opt}" in
+        1) deploy_all_protocols_cli || true ;;
+        2) deploy_reality_cli || true ;;
+        3) deploy_hysteria2_cli || true ;;
+        0) return 0 ;;
+        *) msg_err "输入无效，请重新输入" ;;
+    esac
 }
 
 main_menu

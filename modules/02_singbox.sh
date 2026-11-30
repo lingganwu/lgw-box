@@ -188,7 +188,7 @@ proto_for_type() {
 check_port_fragment() {
     local port="$1" ignore="${2:-}"
     local panel_port
-    panel_port="$(python3 -c 'import json;print(json.load(open("/etc/lgw-box/panel/auth.json")).get("port",2012))' 2>/dev/null || echo "")"
+    panel_port="$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("port",2012))' "${PANEL_DIR}/auth.json" 2>/dev/null || echo "")"
     if [[ -n "${panel_port}" && "${port}" == "${panel_port}" ]]; then
         msg_err "端口 ${port} 已被网页管理面板占用，请换一个端口。"
         return 1
@@ -321,16 +321,39 @@ rebuild_and_restart_singbox() {
     ensure_sb_base_json
     local tmp_out="${SB_CONF_DIR}/config.tmp.json"
     rm -f "${tmp_out}"
-    if ! "${SB_BIN}" merge config.tmp.json -C "${SB_FRAG_DIR}" -D "${SB_CONF_DIR}"; then
+    # 节点停用（面板 node_meta.json，见 panel/server.py _load_node_meta）：只合并不含
+    # 已停用分片的临时目录；与面板 merge_and_validate 同一规则，停用的不进合并配置。
+    # 无元数据文件时行为不变；python3 不可用时不过滤（退回全量合并）。
+    local merge_dir="${SB_FRAG_DIR}"
+    local tmp_merge=""
+    if [[ -f "${VA_DIR}/panel/node_meta.json" ]]; then
+        tmp_merge="$(mktemp -d)"
+        local disabled
+        disabled="$(python3 -c "import json; d=json.load(open('${VA_DIR}/panel/node_meta.json')); print(' '.join(k for k,v in d.items() if isinstance(v,dict) and v.get('enabled') is False))" 2>/dev/null || true)"
+        for f in "${SB_FRAG_DIR}"/*.json; do
+            [[ -e "$f" ]] || continue
+            local base
+            base="$(basename "$f")"
+            if [[ "$base" == *inbounds.json ]] && [[ " $disabled " == *" $base "* ]]; then
+                continue
+            fi
+            cp -f "$f" "${tmp_merge}/"
+        done
+        merge_dir="${tmp_merge}"
+    fi
+    if ! "${SB_BIN}" merge config.tmp.json -C "${merge_dir}" -D "${SB_CONF_DIR}"; then
         rm -f "${tmp_out}"
+        [[ -n "$tmp_merge" ]] && rm -rf "$tmp_merge"
         msg_err " ---> sing-box 分片合并失败！"
         return 1
     fi
     if ! "${SB_BIN}" check -c "${tmp_out}" -D "${SB_CONF_DIR}"; then
         rm -f "${tmp_out}"
+        [[ -n "$tmp_merge" ]] && rm -rf "$tmp_merge"
         msg_err " ---> sing-box 配置校验未通过！"
         return 1
     fi
+    [[ -n "$tmp_merge" ]] && rm -rf "$tmp_merge"
     mv -f "${tmp_out}" "${SB_CONF_DIR}/config.json"
     # #19: 合并后的 config.json 含全部私钥与凭据（merge 会内联证书），收紧为 600
     chmod 600 "${SB_CONF_DIR}/config.json" 2>/dev/null || true
@@ -430,30 +453,49 @@ ensure_users_json() {
     echo "${users_json}"
 }
 
-deploy_reality_cli() {
-    install_or_upgrade_singbox
-    msg_info "\n================ 部署 VLESS + Reality + Vision (免域名主力推荐) ================"
-    read -r -p "请输入 TCP 监听端口 [回车随机 20000-29999]: " port
-    port="${port:-$((RANDOM % 10000 + 20000))}"
-    validate_port "${port}" || return 1
-    # F12: 分片内冲突 + 系统进程占用都查
-    check_port_fragment "${port}" "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json" || return 1
-    check_port_system "${port}" tcp || return 1
-    read -r -p "请输入借用握手的伪装域名 SNI [回车默认 addons.mozilla.org]: " sni
-    sni="${sni:-addons.mozilla.org}"
-    # #55: SNI 加域名格式校验，不合法时给候选再问一次
-    if ! validate_sni "${sni}"; then
-        msg_warn "SNI 格式不正确：${sni}。可用候选：addons.mozilla.org、www.microsoft.com、www.apple.com。"
-        read -r -p "请重新输入 SNI [回车用默认 addons.mozilla.org]: " sni
-        sni="${sni:-addons.mozilla.org}"
-        if ! validate_sni "${sni}"; then
-            msg_err "SNI 仍不正确，已取消部署。"
-            return 1
-        fi
-    fi
-    # F11: 覆盖前确认（Reality 重部署会轮换密钥，客户端需重新导入订阅）
-    confirm_overwrite "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json" "VLESS-Reality" "密钥会轮换，客户端需重新导入订阅" || return 0
+# 在 [lo,hi] 随机挑一个未被分片/系统/面板占用的端口（最多试 50 次），输出端口号。
+# ignore：要忽略的分片文件（覆盖重部署时，旧分片的端口不算占用）。
+_pick_free_port() {
+    local lo="$1" hi="$2" proto="${3:-tcp}" ignore="${4:-}"
+    local i p
+    for ((i=0; i<50; i++)); do
+        p=$((RANDOM % (hi - lo + 1) + lo))
+        validate_port "${p}" >/dev/null 2>&1 || continue
+        check_port_fragment "${p}" "${ignore}" >/dev/null 2>&1 || continue
+        check_port_system "${p}" "${proto}" >/dev/null 2>&1 || continue
+        echo "${p}"
+        return 0
+    done
+    return 1
+}
 
+# 提示输入端口，默认值是已预校验的空闲随机端口（显示在提示里），回车即用默认；
+# 输入非法/被占时报错并重问（默认值不变，除非默认本身被占则重挑一个）。
+# 输出最终端口号。ignore：要忽略的分片文件（覆盖重部署时）。
+# 注意：本函数经 $() 调用，stdout 只输出端口号，其余提示/报错一律走 stderr。
+_prompt_port() {
+    local label="$1" lo="$2" hi="$3" proto="$4" ignore="${5:-}"
+    local def p
+    def="$(_pick_free_port "${lo}" "${hi}" "${proto}" "${ignore}")" || { msg_err "无法在 ${lo}-${hi} 找到空闲端口。" >&2; return 1; }
+    while true; do
+        read -r -p "请输入 ${label} 监听端口 [回车默认 ${def}]: " p
+        p="${p:-${def}}"
+        if validate_port "${p}" >&2 && check_port_fragment "${p}" "${ignore}" >&2 && check_port_system "${p}" "${proto}" >&2; then
+            echo "${p}"
+            return 0
+        fi
+        msg_warn "端口 ${p} 不可用，请重新输入。" >&2
+        # 若默认端口本身已被占，重挑一个默认再问
+        if [[ "${p}" == "${def}" ]]; then
+            def="$(_pick_free_port "${lo}" "${hi}" "${proto}" "${ignore}")" || { msg_err "无法在 ${lo}-${hi} 找到空闲端口。" >&2; return 1; }
+        fi
+    done
+}
+
+# 非交互核心：写 VLESS Reality 分片（端口与 SNI 由调用方传入，已校验）。
+# 供 deploy_reality_cli（交互）与 deploy_all_protocols_cli（一键全装）共用，jq 模板只此一处。
+_write_reality_fragment() {
+    local port="$1" sni="$2"
     local kp priv pub short_id users_json frag_json
     kp="$("${SB_BIN}" generate reality-keypair 2>/dev/null || true)"
     priv="$(echo "${kp}" | awk '/PrivateKey/{print $2}')"
@@ -466,9 +508,7 @@ deploy_reality_cli() {
     short_id="$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
     echo "publicKey:${pub}" > "${SB_FRAG_DIR}/reality_key"
     chmod 600 "${SB_FRAG_DIR}/reality_key"
-
     users_json="$(ensure_users_json)" || return 1
-
     # #3: jq --arg/--argjson 生成 JSON，SNI/密码含引号或反斜杠也不会破坏结构
     if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" --arg priv "${priv}" \
         --arg sid "${short_id}" --argjson users "${users_json}" '
@@ -501,42 +541,19 @@ deploy_reality_cli() {
     printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json"
     chmod 600 "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json"
     allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
-    rebuild_and_restart_singbox || return 1
-    # F7: 部署后健康检查（失败不回滚，但必须明说）
-    check_node_health "${port}" tcp || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
-    msg_warn "重要提醒：请确认云服务商后台防火墙/安全组已放行 TCP ${port} 端口！"
-    show_accounts_cli
+    return 0
 }
 
-deploy_hysteria2_cli() {
-    install_or_upgrade_singbox
-    msg_info "\n================ 部署 Hysteria2 跨洋速度档 (UDP 高速抗丢包) ================"
-    read -r -p "请输入 UDP 监听端口 [回车随机 30000-39999]: " port
-    port="${port:-$((RANDOM % 10000 + 30000))}"
-    validate_port "${port}" || return 1
-    # F12: 分片内冲突 + 系统进程占用都查
-    check_port_fragment "${port}" "${SB_FRAG_DIR}/06_hysteria2_inbounds.json" || return 1
-    check_port_system "${port}" udp || return 1
-    read -r -p "请输入本地宽带下行峰值 Mbps [回车默认 300]: " down_mbps
-    down_mbps="${down_mbps:-300}"
-    read -r -p "请输入本地宽带上行峰值 Mbps [回车默认 100]: " up_mbps
-    up_mbps="${up_mbps:-100}"
-    if ! [[ "${down_mbps}" =~ ^[0-9]+$ ]] || ! [[ "${up_mbps}" =~ ^[0-9]+$ ]] || [[ "${down_mbps}" -lt 1 || "${up_mbps}" -lt 1 ]]; then
-        msg_err "带宽须为正整数 Mbps。"
-        return 1
-    fi
-    # F11: 覆盖前确认
-    confirm_overwrite "${SB_FRAG_DIR}/06_hysteria2_inbounds.json" "Hysteria2" || return 0
-
+# 非交互核心：写 Hysteria2 分片（端口与带宽由调用方传入，已校验）。
+# 注意 up/down 映射保持原样（老板裁决 hy2 不用改）：提示语是客户端视角
+# （家宽下行/上行），字段是服务端视角（up_mbps=服务端上行=客户端下行），
+# 故 up_mbps 取 down_mbps、down_mbps 取 up_mbps，此处是有意的视角换算，不是写反。
+_write_hysteria2_fragment() {
+    local port="$1" down_mbps="$2" up_mbps="$3"
     local c_path k_path sni users_json frag_json
     IFS='|' read -r c_path k_path sni <<< "$(pick_tls_material)"
     [[ -n "${sni}" ]] || { msg_err "未获取到有效的 TLS 材料。"; return 1; }
     users_json="$(ensure_users_json)" || return 1
-
-    # #3: jq 生成。注意 up/down 映射保持原样（老板裁决 hy2 不用改）：
-    # 提示语是客户端视角（家宽下行/上行），字段是服务端视角
-    # （up_mbps=服务端上行=客户端下行），故 up_mbps 取 down_mbps、down_mbps 取 up_mbps，
-    # 此处是有意的视角换算，不是写反。
     if ! frag_json="$(jq -n --argjson port "${port}" \
         --argjson up_mbps "${down_mbps}" --argjson down_mbps "${up_mbps}" \
         --arg sni "${sni}" --arg cpath "${c_path}" --arg kpath "${k_path}" \
@@ -568,13 +585,285 @@ deploy_hysteria2_cli() {
     chmod 600 "${SB_FRAG_DIR}/06_hysteria2_inbounds.json"
     allow_port "${port}" udp || msg_warn "防火墙放行 UDP ${port} 失败，请手动放行。"
     allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 非交互核心：写 Shadowsocks 2022 分片（端口由调用方传入，已校验）。
+# 供 deploy_shadowsocks2022_cli（交互）与 deploy_all_protocols_cli（一键全装）共用，jq 模板只此一处。
+_write_ss2022_fragment() {
+    local port="$1"
+    local users_json ss_users_json frag_json
+    users_json="$(ensure_users_json)" || return 1
+    ss_users_json="$(build_ss_users_json "${users_json}")"
+    # 1.14 要求：2022-blake3 入站必须有顶层 password（PSK），只有 users[].password
+    # 时 initialize 报 missing psk；取首个用户的密钥（ensure_users_json 保证非空）。
+    if ! frag_json="$(jq -n --argjson port "${port}" --argjson users "${ss_users_json}" '
+    {"inbounds": [{"type": "shadowsocks", "tag": "Shadowsocks-2022", "listen": "::", "listen_port": $port,
+      "method": "2022-blake3-aes-128-gcm",
+      "password": $users[0].password,
+      "users": $users}]}')"; then
+        msg_err "生成 Shadowsocks 2022 配置失败。"
+        return 1
+    fi
+    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
+    chmod 600 "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
+    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
+    allow_port "${port}" udp || msg_warn "防火墙放行 UDP ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 非交互核心：写 TUIC / Trojan / AnyTLS / VLESS-TLS 分片（协议与端口由调用方传入，已校验）。
+# 供 deploy_extra_protocols_cli（交互）与 deploy_all_protocols_cli（一键全装）共用，jq 模板只此一处。
+# proto 取值：tuic / trojan / anytls / vless-tls。
+_write_tls_proto_fragment() {
+    local proto="$1" port="$2"
+    local target_frag target_proto
+    case "${proto}" in
+        tuic) target_frag="09_tuic_inbounds.json"; target_proto="udp" ;;
+        trojan) target_frag="04_trojan_TCP_inbounds.json"; target_proto="tcp" ;;
+        anytls) target_frag="13_anytls_inbounds.json"; target_proto="tcp" ;;
+        vless-tls) target_frag="02_VLESS_TCP_inbounds.json"; target_proto="tcp" ;;
+        *) msg_err "未知协议：${proto}"; return 1 ;;
+    esac
+    local c_path k_path sni users_json frag_json
+    IFS='|' read -r c_path k_path sni <<< "$(pick_tls_material)"
+    [[ -n "${sni}" ]] || { msg_err "未获取到有效的 TLS 材料。"; return 1; }
+    users_json="$(ensure_users_json)" || return 1
+    # #3: 以下四种协议一律 jq --arg/--argjson 生成，不再 heredoc 插变量
+    case "${proto}" in
+        tuic)
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "tuic", "tag": "TUIC-v5", "listen": "::", "listen_port": $port,
+              "congestion_control": "bbr",
+              "users": [$users[] | {name: (.prefix + "-TUIC_v5"), uuid: (if .uuid != "" then .uuid else .password end), password: (if .password != "" then .password else .uuid end)}],
+              "tls": {"enabled": true, "server_name": $sni, "alpn": ["h3"], "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
+                msg_err "生成 TUIC 配置失败。"; return 1
+            fi
+            ;;
+        trojan)
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "trojan", "tag": "Trojan-TLS", "listen": "::", "listen_port": $port,
+              "users": [$users[] | {name: (.prefix + "-Trojan_TLS"), password: (if .password != "" then .password else .uuid end)}],
+              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
+                msg_err "生成 Trojan 配置失败。"; return 1
+            fi
+            ;;
+        anytls)
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "anytls", "tag": "AnyTLS", "listen": "::", "listen_port": $port,
+              "users": [$users[] | {name: (.prefix + "-AnyTLS"), password: (if .password != "" then .password else .uuid end)}],
+              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
+                msg_err "生成 AnyTLS 配置失败。"; return 1
+            fi
+            ;;
+        vless-tls)
+            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
+                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
+            {"inbounds": [{"type": "vless", "tag": "VLESS-TLS-Vision", "listen": "::", "listen_port": $port,
+              "tcp_fast_open": true, "tcp_multi_path": true,
+              "users": [$users[] | {name: (.prefix + "-VLESS_TLS_Vision"), uuid: (if .uuid != "" then .uuid else .password end), flow: "xtls-rprx-vision"}],
+              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
+                msg_err "生成 VLESS-TLS 配置失败。"; return 1
+            fi
+            ;;
+    esac
+    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
+    chmod 600 "${SB_FRAG_DIR}/${target_frag}"
+    allow_port "${port}" "${target_proto}" || msg_warn "防火墙放行 ${target_proto^^} ${port} 失败，请手动放行。"
+    return 0
+}
+
+# 一键部署全部协议（子菜单 1）：VLESS Reality、Hysteria2、Shadowsocks 2022、
+# TUIC v5、Trojan、AnyTLS，六协议一次装完。
+# 交互：每项都提示用户填（端口/SNI/带宽），每个提示都带默认值，回车即默认；
+# 已部署的协议先问是否覆盖（confirm_overwrite），拒绝则跳过并注明。
+# 只做一次合并 + 一次重启；某协议失败只报出来并继续其余，最后汇总成功/失败；
+# 失败的协议不留残缺分片（核心写失败时不落盘，旧分片保持原样），合并只含完整分片。
+deploy_all_protocols_cli() {
+    install_or_upgrade_singbox
+    apply_bbr_and_buffers || true
+    msg_info "\n================ 一键部署全部协议（6 协议一次装完） ================"
+    msg_info "每项都会提示，默认值已填好，直接回车即用默认；想改再敲值。"
+    local -a _names=() _ports=() _stats=()
+    local _ok=0 _fail=0 _skip=0
+    local _frag _port _sni _down _up _rc _label
+    # 小结记录：名字 | 端口 | 状态（已部署/已跳过/失败）
+    _rec() { _names+=("$1"); _ports+=("$2"); _stats+=("$3"); }
+    # 某协议失败时记一笔并继续（不中断其余协议）
+    _fail_rec() { _rec "$1" "$2" "失败：$3"; _fail=$((_fail+1)); }
+
+    # ---- 1) VLESS Reality（TCP 20000-29999，SNI 默认 addons.mozilla.org）----
+    _label="VLESS-Reality"; _frag="${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json"
+    local _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "VLESS-Reality" "密钥会轮换，客户端需重新导入订阅"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "VLESS Reality TCP" 20000 29999 tcp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            read -r -p "请输入 VLESS Reality 伪装域名 SNI [回车默认 addons.mozilla.org]: " _sni
+            _sni="${_sni:-addons.mozilla.org}"
+            if ! validate_sni "${_sni}"; then
+                msg_warn "SNI 格式不正确：${_sni}。可用候选：addons.mozilla.org、www.microsoft.com、www.apple.com。"
+                read -r -p "请重新输入 SNI [回车用默认 addons.mozilla.org]: " _sni
+                _sni="${_sni:-addons.mozilla.org}"
+            fi
+            if validate_sni "${_sni}" && _write_reality_fragment "${_port}" "${_sni}"; then
+                _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1))
+            else
+                _fail_rec "${_label}" "${_port}" "SNI 无效或写入分片失败"
+            fi
+        fi
+    fi
+
+    # ---- 2) Hysteria2（UDP 30000-39999，带宽默认 300/100；up/down 映射冻结不动）----
+    _label="Hysteria2"; _frag="${SB_FRAG_DIR}/06_hysteria2_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "Hysteria2"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "Hysteria2 UDP" 30000 39999 udp "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            read -r -p "请输入本地宽带下行峰值 Mbps [回车默认 300]: " _down; _down="${_down:-300}"
+            read -r -p "请输入本地宽带上行峰值 Mbps [回车默认 100]: " _up; _up="${_up:-100}"
+            if [[ "${_down}" =~ ^[0-9]+$ && "${_up}" =~ ^[0-9]+$ && "${_down}" -ge 1 && "${_up}" -ge 1 ]] && _write_hysteria2_fragment "${_port}" "${_down}" "${_up}"; then
+                _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1))
+            else
+                _fail_rec "${_label}" "${_port}" "带宽无效或写入分片失败"
+            fi
+        fi
+    fi
+
+    # ---- 3) Shadowsocks 2022（TCP+UDP 40000-49999）----
+    _label="Shadowsocks-2022"; _frag="${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
+    _do_it=1
+    if [[ -f "${_frag}" ]]; then
+        if ! confirm_overwrite "${_frag}" "Shadowsocks 2022"; then
+            _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); _do_it=0
+        fi
+    fi
+    if [[ "${_do_it}" -eq 1 ]]; then
+        _port="$(_prompt_port "Shadowsocks 2022" 40000 49999 both "${_frag}")" || { _fail_rec "${_label}" "-" "端口无效"; _port=""; }
+        if [[ -n "${_port}" ]]; then
+            if _write_ss2022_fragment "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+        fi
+    fi
+
+    # ---- 4/5/6) TUIC v5（UDP）、Trojan（TCP）、AnyTLS（TCP，各 40000-49999）----
+    local _proto _frag2
+    for _proto in tuic trojan anytls; do
+        case "${_proto}" in
+            tuic) _label="TUIC-v5"; _frag2="${SB_FRAG_DIR}/09_tuic_inbounds.json" ;;
+            trojan) _label="Trojan-TLS"; _frag2="${SB_FRAG_DIR}/04_trojan_TCP_inbounds.json" ;;
+            anytls) _label="AnyTLS"; _frag2="${SB_FRAG_DIR}/13_anytls_inbounds.json" ;;
+        esac
+        if [[ -f "${_frag2}" ]]; then
+            if ! confirm_overwrite "${_frag2}" "${_label}"; then
+                _rec "${_label}" "$(jq -r '.inbounds[0].listen_port // "未知"' "${_frag2}" 2>/dev/null)" "已部署，跳过"; _skip=$((_skip+1)); continue
+            fi
+        fi
+        local _pp="tcp"; [[ "${_proto}" == "tuic" ]] && _pp="udp"
+        _port="$(_prompt_port "${_label}" 40000 49999 "${_pp}" "${_frag2}")" || { _fail_rec "${_label}" "-" "端口无效"; continue; }
+        if _write_tls_proto_fragment "${_proto}" "${_port}"; then _rec "${_label}" "${_port}" "已部署"; _ok=$((_ok+1)); else _fail_rec "${_label}" "${_port}" "写入分片失败"; fi
+    done
+
+    # ---- 汇总 + 一次合并重启 ----
+    msg_info "\n================ 部署汇总 ================"
+    local i
+    for ((i=0; i<${#_names[@]}; i++)); do
+        echo "  ${_names[$i]}：端口 ${_ports[$i]}，${_stats[$i]}"
+    done
+    echo "  合计：成功 ${_ok} 个，跳过 ${_skip} 个，失败 ${_fail} 个"
+    if [[ "${_ok}" -eq 0 ]]; then
+        [[ "${_fail}" -gt 0 ]] && { msg_err "全部失败或无新部署，未做合并重启。"; return 1; }
+        msg_info "没有新部署的协议，无需合并重启。"
+        show_accounts_cli
+        return 0
+    fi
+    if ! rebuild_and_restart_singbox; then
+        msg_err "合并或重启失败：分片已写入但未生效，请检查端口占用或执行 journalctl -u sing-box -n 30 查看原因。"
+        return 1
+    fi
+    # 健康检查（失败只警告，不改已部署状态）
+    for ((i=0; i<${#_names[@]}; i++)); do
+        [[ "${_stats[$i]}" == "已部署" ]] || continue
+        local _hp="tcp"; [[ "${_names[$i]}" == "Hysteria2" || "${_names[$i]}" == "TUIC-v5" ]] && _hp="udp"; [[ "${_names[$i]}" == "Shadowsocks-2022" ]] && _hp="both"
+        check_node_health "${_ports[$i]}" "${_hp}" || msg_warn "${_names[$i]}（端口 ${_ports[$i]}）健康检查未通过，请按上面提示排查后再使用。"
+    done
+    msg_warn "重要提醒：请确认云服务商后台防火墙/安全组已放行上述端口！"
+    show_accounts_cli
+    [[ "${_fail}" -gt 0 ]] && return 1
+    return 0
+}
+
+deploy_reality_cli() {
+    install_or_upgrade_singbox
+    msg_info "\n================ 部署 VLESS + Reality + Vision (免域名主力推荐) ================"
+    read -r -p "请输入 TCP 监听端口 [回车随机 20000-29999]: " port
+    port="${port:-$((RANDOM % 10000 + 20000))}"
+    validate_port "${port}" || return 1
+    # F12: 分片内冲突 + 系统进程占用都查
+    check_port_fragment "${port}" "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json" || return 1
+    check_port_system "${port}" tcp || return 1
+    read -r -p "请输入借用握手的伪装域名 SNI [回车默认 addons.mozilla.org]: " sni
+    sni="${sni:-addons.mozilla.org}"
+    # #55: SNI 加域名格式校验，不合法时给候选再问一次
+    if ! validate_sni "${sni}"; then
+        msg_warn "SNI 格式不正确：${sni}。可用候选：addons.mozilla.org、www.microsoft.com、www.apple.com。"
+        read -r -p "请重新输入 SNI [回车用默认 addons.mozilla.org]: " sni
+        sni="${sni:-addons.mozilla.org}"
+        if ! validate_sni "${sni}"; then
+            msg_err "SNI 仍不正确，已取消部署。"
+            return 1
+        fi
+    fi
+    # F11: 覆盖前确认（Reality 重部署会轮换密钥，客户端需重新导入订阅）
+    confirm_overwrite "${SB_FRAG_DIR}/07_VLESS_vision_reality_inbounds.json" "VLESS-Reality" "密钥会轮换，客户端需重新导入订阅" || return 0
+
+    _write_reality_fragment "${port}" "${sni}" || return 1
+    rebuild_and_restart_singbox || return 1
+    # F7: 部署后健康检查（失败不回滚，但必须明说）
+    check_node_health "${port}" tcp || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
+    msg_warn "重要提醒：请确认云服务商后台防火墙/安全组已放行 TCP ${port} 端口！"
+    show_accounts_cli
+}
+
+deploy_hysteria2_cli() {
+    install_or_upgrade_singbox
+    msg_info "\n================ 部署 Hysteria2 跨洋速度档 (UDP 高速抗丢包) ================"
+    read -r -p "请输入 UDP 监听端口 [回车随机 30000-39999]: " port
+    port="${port:-$((RANDOM % 10000 + 30000))}"
+    validate_port "${port}" || return 1
+    # F12: 分片内冲突 + 系统进程占用都查
+    check_port_fragment "${port}" "${SB_FRAG_DIR}/06_hysteria2_inbounds.json" || return 1
+    check_port_system "${port}" udp || return 1
+    read -r -p "请输入本地宽带下行峰值 Mbps [回车默认 300]: " down_mbps
+    down_mbps="${down_mbps:-300}"
+    read -r -p "请输入本地宽带上行峰值 Mbps [回车默认 100]: " up_mbps
+    up_mbps="${up_mbps:-100}"
+    if ! [[ "${down_mbps}" =~ ^[0-9]+$ ]] || ! [[ "${up_mbps}" =~ ^[0-9]+$ ]] || [[ "${down_mbps}" -lt 1 || "${up_mbps}" -lt 1 ]]; then
+        msg_err "带宽须为正整数 Mbps。"
+        return 1
+    fi
+    # F11: 覆盖前确认
+    confirm_overwrite "${SB_FRAG_DIR}/06_hysteria2_inbounds.json" "Hysteria2" || return 0
+
+    _write_hysteria2_fragment "${port}" "${down_mbps}" "${up_mbps}" || return 1
     apply_bbr_and_buffers || true
     rebuild_and_restart_singbox || return 1
     # F7: 部署后健康检查（失败不回滚，但必须明说）
     check_node_health "${port}" udp || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
     msg_warn "重要提醒：请确认云服务商后台防火墙/安全组已放行 UDP ${port} 端口！"
     # #48: 部署后提醒端口跳跃
-    msg_info "提示：晚高峰 UDP 限速可执行 lgw 再选 7 再选 4 开启 UDP 端口跳跃。"
+    msg_info "提示：晚高峰 UDP 限速可执行 lgw 再选 6 再选 4 开启 UDP 端口跳跃。"
     show_accounts_cli
 }
 
@@ -616,24 +905,7 @@ deploy_shadowsocks2022_cli() {
     # F11: 覆盖前确认
     confirm_overwrite "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json" "Shadowsocks 2022" || return 0
 
-    local users_json ss_users_json frag_json
-    users_json="$(ensure_users_json)" || return 1
-    ss_users_json="$(build_ss_users_json "${users_json}")"
-
-    # 1.14 要求：2022-blake3 入站必须有顶层 password（PSK），只有 users[].password
-    # 时 initialize 报 missing psk；取首个用户的密钥（ensure_users_json 保证非空）。
-    if ! frag_json="$(jq -n --argjson port "${port}" --argjson users "${ss_users_json}" '
-    {"inbounds": [{"type": "shadowsocks", "tag": "Shadowsocks-2022", "listen": "::", "listen_port": $port,
-      "method": "2022-blake3-aes-128-gcm",
-      "password": $users[0].password,
-      "users": $users}]}')"; then
-        msg_err "生成 Shadowsocks 2022 配置失败。"
-        return 1
-    fi
-    printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
-    chmod 600 "${SB_FRAG_DIR}/08_shadowsocks_inbounds.json"
-    allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
-    allow_port "${port}" udp || msg_warn "防火墙放行 UDP ${port} 失败，请手动放行。"
+    _write_ss2022_fragment "${port}" || return 1
     rebuild_and_restart_singbox || return 1
     # F7: 部署后健康检查（失败不回滚，但必须明说）
     check_node_health "${port}" both || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
@@ -700,65 +972,15 @@ deploy_extra_protocols_cli() {
     check_port_system "${port}" "${target_proto}" || return 1
     # F11: 覆盖前确认
     confirm_overwrite "${SB_FRAG_DIR}/${target_frag}" "${target_label}" || return 0
-    local c_path k_path sni users_json frag_json
-    IFS='|' read -r c_path k_path sni <<< "$(pick_tls_material)"
-    [[ -n "${sni}" ]] || { msg_err "未获取到有效的 TLS 材料。"; return 1; }
-    users_json="$(ensure_users_json)" || return 1
-
-    # #3: 以下四种协议一律 jq --arg/--argjson 生成，不再 heredoc 插变量
+    local _proto
     case "${ex_opt}" in
-        1)
-            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
-                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
-            {"inbounds": [{"type": "tuic", "tag": "TUIC-v5", "listen": "::", "listen_port": $port,
-              "congestion_control": "bbr",
-              "users": [$users[] | {name: (.prefix + "-TUIC_v5"), uuid: (if .uuid != "" then .uuid else .password end), password: (if .password != "" then .password else .uuid end)}],
-              "tls": {"enabled": true, "server_name": $sni, "alpn": ["h3"], "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
-                msg_err "生成 TUIC 配置失败。"; return 1
-            fi
-            printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
-            chmod 600 "${SB_FRAG_DIR}/${target_frag}"
-            allow_port "${port}" udp || msg_warn "防火墙放行 UDP ${port} 失败，请手动放行。"
-            ;;
-        2)
-            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
-                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
-            {"inbounds": [{"type": "trojan", "tag": "Trojan-TLS", "listen": "::", "listen_port": $port,
-              "users": [$users[] | {name: (.prefix + "-Trojan_TLS"), password: (if .password != "" then .password else .uuid end)}],
-              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
-                msg_err "生成 Trojan 配置失败。"; return 1
-            fi
-            printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
-            chmod 600 "${SB_FRAG_DIR}/${target_frag}"
-            allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
-            ;;
-        3)
-            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
-                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
-            {"inbounds": [{"type": "anytls", "tag": "AnyTLS", "listen": "::", "listen_port": $port,
-              "users": [$users[] | {name: (.prefix + "-AnyTLS"), password: (if .password != "" then .password else .uuid end)}],
-              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
-                msg_err "生成 AnyTLS 配置失败。"; return 1
-            fi
-            printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
-            chmod 600 "${SB_FRAG_DIR}/${target_frag}"
-            allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
-            ;;
-        4)
-            if ! frag_json="$(jq -n --argjson port "${port}" --arg sni "${sni}" \
-                --arg cpath "${c_path}" --arg kpath "${k_path}" --argjson users "${users_json}" '
-            {"inbounds": [{"type": "vless", "tag": "VLESS-TLS-Vision", "listen": "::", "listen_port": $port,
-              "tcp_fast_open": true, "tcp_multi_path": true,
-              "users": [$users[] | {name: (.prefix + "-VLESS_TLS_Vision"), uuid: (if .uuid != "" then .uuid else .password end), flow: "xtls-rprx-vision"}],
-              "tls": {"enabled": true, "server_name": $sni, "certificate_path": $cpath, "key_path": $kpath}}]}')"; then
-                msg_err "生成 VLESS-TLS 配置失败。"; return 1
-            fi
-            printf '%s' "${frag_json}" > "${SB_FRAG_DIR}/${target_frag}"
-            chmod 600 "${SB_FRAG_DIR}/${target_frag}"
-            allow_port "${port}" tcp || msg_warn "防火墙放行 TCP ${port} 失败，请手动放行。"
-            ;;
+        1) _proto="tuic" ;;
+        2) _proto="trojan" ;;
+        3) _proto="anytls" ;;
+        4) _proto="vless-tls" ;;
         *) return 0 ;;
     esac
+    _write_tls_proto_fragment "${_proto}" "${port}" || return 1
     rebuild_and_restart_singbox || return 1
     # F7: 部署后健康检查（失败不回滚，但必须明说）
     check_node_health "${port}" "${target_proto}" || msg_warn "节点已写入配置但健康检查未通过，请按上面提示排查后再使用。"
@@ -865,9 +1087,9 @@ show_accounts_cli() {
     else
         msg_info "\n================ 当前已部署节点与订阅链接 ================"
     fi
-    python3 - "${filter_prefix}" <<'PY' || true
+    python3 - "${filter_prefix}" "${PANEL_DIR}" <<'PY' || true
 import base64, importlib.util, sys
-spec = importlib.util.spec_from_file_location("srv", "/etc/lgw-box/panel/server.py")
+spec = importlib.util.spec_from_file_location("srv", sys.argv[2] + "/server.py")
 srv = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(srv)
 dash = srv.collect_dashboard()
@@ -1125,7 +1347,7 @@ PY
             echo "${_del_out}"
             # #40: 删最后一个用户被拒时，给出下一步
             if [[ "${_del_out}" == *" [失败] "* && "${_del_out}" == *"至少"* ]]; then
-                msg_warn "提示：该节点仅剩此用户，无法直接删除。请先为该节点加一个用户（选 2），或删除整个节点（主菜单 4 → 6）。"
+                msg_warn "提示：该节点仅剩此用户，无法直接删除。请先为该节点加一个用户（选 2），或删除整个节点（主菜单 3 → 6）。"
             fi
             ;;
         4) change_user_credential_cli ;;
