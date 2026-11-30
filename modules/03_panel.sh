@@ -373,7 +373,7 @@ uninstall_all_lgw_box() {
     echo "  - 网页管理面板与登录账号（${PANEL_DIR}）"
     echo "  - 全部用户订阅链接（删除后所有客户端立即断线）"
     echo "  - 系统调优文件 /etc/sysctl.d/99-lgw-box-singbox.conf"
-    echo "  - iptables 端口跳跃规则、ufw/firewalld 放行规则"
+    echo "  - iptables 端口跳跃规则、防火墙放行规则（iptables/ufw/firewalld/nft）"
     echo "  - ACME 证书工具 ~/.acme.sh 及其定时续期任务"
     echo "  - 安装目录 ${VA_DIR} 与命令 /usr/bin/lgw"
     echo ""
@@ -474,6 +474,21 @@ uninstall_all_lgw_box() {
         if [[ "${_nft_del}" -eq 1 ]]; then
             _fw_names+=("nftables")
         fi
+    fi
+    # iptables INPUT 放行规则（01_env.sh allow_port 的 iptables 兜底：-I INPUT -p proto
+    # --dport port -j ACCEPT，无 comment 标记；按端口 + 协议精确匹配反删，只删与
+    # allow_port 写法完全一致的规则；allow_port 写前先查 -C，故每组最多一条，循环删是兜底）
+    if [[ "${#_ports[@]}" -gt 0 ]] && command -v iptables >/dev/null 2>&1; then
+        local _ipt_del=0 _proto
+        for _p in "${_ports[@]}"; do
+            for _proto in tcp udp; do
+                while iptables -C INPUT -p "${_proto}" --dport "${_p}" -j ACCEPT >/dev/null 2>&1; do
+                    iptables -D INPUT -p "${_proto}" --dport "${_p}" -j ACCEPT >/dev/null 2>&1 || break
+                    _ipt_del=1
+                done
+            done
+        done
+        [[ "${_ipt_del}" -eq 1 ]] && _fw_names+=("iptables")
     fi
     if [[ "${#_fw_names[@]}" -gt 0 ]]; then
         msg_ok "  [4/4] 已清理防火墙放行规则（${_fw_names[*]}，端口：${_ports[*]}）"

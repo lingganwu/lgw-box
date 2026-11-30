@@ -257,6 +257,19 @@ def get_public_ip() -> str:
     return "YOUR_SERVER_IP"
 
 
+def public_ip_last_ok() -> float | None:
+    """公网 IP 最近一次成功获取的时间（总监 P0-2A：缺重试按钮与最近成功同步时间戳）。
+    get_public_ip 成功时写 public_ip.cache，缓存文件 mtime 即最近成功时间；
+    从未成功过返回 None。"""
+    try:
+        cache = PANEL_DIR / "public_ip.cache"
+        if cache.is_file() and cache.read_text(encoding="utf-8").strip():
+            return cache.stat().st_mtime
+    except Exception:
+        pass
+    return None
+
+
 def pbkdf2_hash(password: str, salt_hex: str) -> str:
     return hashlib.pbkdf2_hmac(
         "sha256", password.encode("utf-8"), bytes.fromhex(salt_hex), 200_000
@@ -1665,16 +1678,16 @@ def is_singbox_active() -> bool:
 SRS_RULE_SETS = [
     {"tag": "geosite-cn", "type": "remote", "format": "binary",
      "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/cn.srs",
-     "download_detour": "direct", "update_interval": "1d"},
+     "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geosite-geolocation-!cn", "type": "remote", "format": "binary",
      "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geosite/geolocation-!cn.srs",
-     "download_detour": "direct", "update_interval": "1d"},
+     "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geoip-cn", "type": "remote", "format": "binary",
      "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/cn.srs",
-     "download_detour": "direct", "update_interval": "1d"},
+     "http_client": "direct-client", "update_interval": "1d"},
     {"tag": "geoip-private", "type": "remote", "format": "binary",
      "url": "https://gh-proxy.com/https://raw.githubusercontent.com/MetaCubeX/meta-rules-dat/sing/geo/geoip/private.srs",
-     "download_detour": "direct", "update_interval": "1d"},
+     "http_client": "direct-client", "update_interval": "1d"},
 ]
 
 
@@ -1711,7 +1724,21 @@ def _ensure_base_sections(doc: dict):
         doc["outbounds"] = [{"type": "direct", "tag": "direct"}]
     route = doc.setdefault("route", {})
     route.setdefault("default_domain_resolver", "local")
+    # sing-box 1.14：rule_set 的 download_detour 已废弃（1.16 移除），改走显式 http_client；
+    # 无 detour 的直连客户端（直接拨号）可避开 1.14.0 的 "empty direct" 校验 bug，
+    # 也不触发隐式默认客户端的废弃 WARN；default_http_client 须显式指定才不报 WARN。
+    hc = doc.setdefault("http_clients", [])
+    if not any(isinstance(c, dict) and c.get("tag") == "direct-client" for c in hc):
+        hc.append({"tag": "direct-client"})
+    route.setdefault("default_http_client", "direct-client")
     rs = route.setdefault("rule_set", [])
+    # 迁移旧配置：已落盘的 download_detour 条目（1.14 WARN，1.16 将失效）改走 http_client；
+    # shell 写的无下载字段条目也补上，避免回落到隐式默认客户端；用户自有的 http_client 不动。
+    for r in rs:
+        if isinstance(r, dict) and r.get("type") == "remote":
+            if "download_detour" in r:
+                del r["download_detour"]
+            r.setdefault("http_client", "direct-client")
     have = {r.get("tag") for r in rs if isinstance(r, dict)}
     for s in SRS_RULE_SETS:
         if s["tag"] not in have:
@@ -2692,16 +2719,19 @@ def traffic_snapshot(range_name: str = None, from_date: str = None) -> dict:
     except urllib.error.HTTPError as exc:
         # 401：面板密钥与 sing-box 配置里的 clash_api secret 不一致（常见于改密码后未重建），
         # 不是 sing-box 未运行；其他 HTTP 码另算
+        # last_ok：最近一次成功同步的时间戳（总监 P1-1），供前端显示“最近一次成功同步”
+        _last_ok = _TRAFFIC_STATE.get("ts")
         if exc.code == 401:
-            return {"ok": False, "available": False, "reason": "auth",
+            return {"ok": False, "available": False, "reason": "auth", "last_ok": _last_ok,
                     "error": "clash_api 鉴权失败（401）：面板密钥与 sing-box 配置里的 clash_api secret 不一致，请在仪表盘点「重启服务」重建 sing-box 配置后重试"}
-        return {"ok": False, "available": False, "reason": "http",
+        return {"ok": False, "available": False, "reason": "http", "last_ok": _last_ok,
                 "error": f"clash_api 请求失败（HTTP {exc.code}），请检查 sing-box 状态后重试"}
     except Exception as exc:
+        _last_ok = _TRAFFIC_STATE.get("ts")
         if _is_conn_refused(exc):
-            return {"ok": False, "available": False, "reason": "down",
+            return {"ok": False, "available": False, "reason": "down", "last_ok": _last_ok,
                     "error": "clash_api 连不上（127.0.0.1:9090 连接被拒）：sing-box 未运行或未监听 9090，请先部署或重启 sing-box"}
-        return {"ok": False, "available": False, "reason": "other",
+        return {"ok": False, "available": False, "reason": "other", "last_ok": _last_ok,
                 "error": f"clash_api 不可用：{exc}"}
     conns = []
     core_up = core_down = 0
@@ -2789,12 +2819,15 @@ def traffic_snapshot(range_name: str = None, from_date: str = None) -> dict:
             threading.Thread(target=_bg_restart, daemon=True).start()
         _traffic_save()
         out = {"ok": True, "available": True, "up": up, "down": down,
-               "connections": len(conns),
+               "connections": len(conns), "last_ok": now,
                "total_up": st["total_up"], "total_down": st["total_down"],
                "day_up": st["day_up"], "day_down": st["day_down"],
                "month_up": st["month_up"], "month_down": st["month_down"],
                "core_total_up": st["core_total_up"], "core_total_down": st["core_total_down"],
-               "by_inbound": {k: dict(v) for k, v in st["by_inbound"].items()}}
+               "by_inbound": {k: dict(v) for k, v in st["by_inbound"].items()},
+               # UI 创新：流量图只读现有按日账本（365 天）；当日桶尚未归档，前端用
+               # day_up/day_down 补今天一点。统计逻辑（采样/累计/剪裁）一字未动。
+               "days": {k: dict(v) for k, v in (st.get("days") or {}).items()}}
         # 周期汇总（无参数时不加 "range" 键，返回形状不变）
         if range_name:
             _rs = _traffic_range_summary(st, range_name, from_date)
@@ -4209,6 +4242,7 @@ def collect_dashboard(pub: str = "") -> dict:
             "panel_version": get_panel_version(),
             "bbr": f"{bbr} (Socket缓冲 {rmem})",
             "public_ip": pub_ip,
+            "public_ip_last_ok": public_ip_last_ok(),
             "load": f"{load[0]:.2f} / {load[1]:.2f} / {load[2]:.2f}",
             "frag_dir": str(SB_FRAG_DIR),
             "use_https": _mode["use_https"],
@@ -4423,7 +4457,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <style>
 :root{--bg:#0b1120;--panel:#162032;--border:#293548;--text:#f1f5f9;--sub:#c3cede;--pri:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
-body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-height:1.5;}
+body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-height:1.5;font-size:13px;}
 .wrap{max-width:1160px;margin:0 auto;}
 .card{background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:18px 20px;margin-bottom:18px;}
 .flex{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;}
@@ -4435,19 +4469,46 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 /* 第六批⑨：≤820px 时只恢复 .node-head 换行不够，.node-btns 自身仍 nowrap，
    320–375px 视口下三个按钮（约 298px）会溢出；媒体查询里也让按钮组换行 */
 @media (max-width:820px){.node-head{flex-wrap:wrap;}.node-head .node-btns{flex-wrap:wrap;}}
-.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;}
-.guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:14px;margin-top:14px;}
-.guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;}
-.guide-box h3{font-size:14px;margin-bottom:6px;color:var(--pri);}
-.guide-box p{font-size:12.5px;color:var(--sub);line-height:1.6;}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;align-items:stretch;}
+.guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin-top:14px;align-items:stretch;}
+.guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;}
+/* 证书页方式 B 通栏（与自动申请/方式 A 两栏上下拼，不再半幅悬空） */
+.guide-box-wide{grid-column:1/-1;}
+.guide-box h3{font-size:13px;margin-bottom:6px;color:var(--pri);}
+.guide-box p{font-size:12px;color:var(--sub);line-height:1.6;}
 /* CUE §5：固定可见字段名（替代纯 placeholder），填完仍能看到字段名 */
 .fld{display:flex;flex-direction:column;gap:3px;min-width:0;}
 .fld-t{font-size:12px;color:var(--sub);}
-.stat{background:#0f172a;border:1px solid var(--border);border-radius:9px;padding:13px;}
-.stat .k{font-size:12px;color:var(--sub);margin-bottom:5px;}
-.stat .v{font-size:16px;font-weight:600;}
-/* 仪表盘分区小标题（服务状态 / 节点总览 / 服务器 / 证书与流量） */
-.sec-h{font-size:13px;font-weight:700;color:var(--pri);margin:18px 0 0;letter-spacing:.06em;}
+.stat{background:#0f172a;border:1px solid var(--border);border-radius:9px;padding:13px;display:flex;flex-direction:column;}
+.stat .k{font-size:12px;color:var(--sub);margin-bottom:5px;line-height:1.5;}
+.stat .v{font-size:16px;font-weight:600;line-height:1.5;}
+/* 统一状态 pill（圆点 + 文字，颜色按状态走绿/红/橙/灰）：仪表盘统计格里的状态一律用它，
+   不再混用红点+文字 / .tag / 纯文字三种写法。指挥台 hero 的大圆点+大字是主视觉，单独保留。 */
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;font-size:12px;font-weight:600;line-height:1.5;white-space:nowrap;}
+.pill::before{content:'';width:7px;height:7px;border-radius:50%;background:currentColor;flex:none;}
+.pill-ok{background:rgba(34,197,94,.14);color:#4ade80;}
+.pill-err{background:rgba(239,68,68,.14);color:#fca5a5;}
+.pill-warn{background:rgba(245,158,11,.14);color:#fbbf24;}
+.pill-mut{background:rgba(148,163,184,.14);color:#94a3b8;}
+/* 深色自定义文件按钮（替换浏览器原生白底 Choose File 控件） */
+.file-btn{display:inline-flex;align-items:center;gap:8px;background:#0f172a;border:1px solid var(--border);border-radius:8px;padding:8px 12px;cursor:pointer;font-size:13px;color:var(--text);max-width:100%;}
+.file-btn:hover{border-color:var(--pri);}
+.file-btn input{display:none;}
+.file-btn-label{flex:none;font-weight:600;color:var(--pri);}
+.file-name{color:var(--sub);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0;}
+/* 空状态（图标 + 一句话 + 操作按钮）：节点、用户页空页不再只有一行字 */
+.empty-state{display:flex;flex-direction:column;align-items:center;gap:10px;text-align:center;padding:28px 16px;color:var(--sub);font-size:13px;line-height:1.7;}
+.empty-state svg{opacity:.4;}
+.empty-title{color:var(--text);font-size:14px;font-weight:600;}
+/* 二维码“已隐藏”深色占位（不再是白底空盒子） */
+.qr-hidden{display:flex;flex-direction:column;align-items:center;justify-content:center;gap:8px;color:var(--sub);font-size:12px;text-align:center;padding:8px;}
+.qr-hidden svg{opacity:.35;}
+/* 用户页表单行：同一行等高对齐（输入框/下拉/按钮同高 36px），桌面不换行，窄屏再换行 */
+.form-row{flex-wrap:nowrap;}
+.form-row input,.form-row select,.form-row button{height:36px;}
+@media (max-width:820px){.form-row{flex-wrap:wrap;}.form-row input,.form-row select{width:100% !important;}}
+/* 仪表盘分区小标题（服务状态 / 节点总览 / 服务器 / 证书） */
+.sec-h{font-size:13px;font-weight:700;color:var(--pri);margin:14px 0 0;letter-spacing:.06em;}
 /* 节点总览卡片横跨整行 */
 .stat-wide{grid-column:1/-1;}
 /* 状态圆点（sing-box 运行中绿色 / 未运行红色） */
@@ -4474,7 +4535,9 @@ table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;}
 .table-wrap table{min-width:560px;}
 th,td{padding:10px 8px;border-bottom:1px solid var(--border);text-align:left;}
 th{color:var(--sub);font-weight:500;}
-code{background:#0f172a;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;}
+code{background:#0f172a;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;overflow-wrap:anywhere;}
+/* 总监 P2-2：长串容器（订阅链接、凭据）375px 下不撑爆，点遮挡文本直接复制完整内容 */
+code.subUrl,code.credCell{overflow-wrap:anywhere;word-break:break-all;cursor:pointer;}
 details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 .hidden{display:none!important;}
 @keyframes spin{to{transform:rotate(360deg);}}
@@ -4484,17 +4547,47 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 /* 多级菜单（T20261129-033 P1）：左侧导航 + 内容区，8 个一级页面 */
 .layout{display:flex;gap:16px;align-items:flex-start;}
 .side{position:sticky;top:20px;flex:0 0 188px;background:var(--panel);border:1px solid var(--border);border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;}
-.side-title{font-size:15px;font-weight:700;padding:6px 10px 10px;color:var(--pri);border-bottom:1px solid var(--border);margin-bottom:6px;}
-.nav{display:block;width:100%;text-align:left;background:transparent;color:var(--text);padding:10px 12px;border-radius:8px;font-size:14px;}
+.side-title{padding:6px 10px 10px;border-bottom:1px solid var(--border);margin-bottom:6px;}
+/* UI 创新：品牌 wordmark（房子标记 + lgw-box + 版本芯片）、指挥台 hero、协议色条与流量条、流量图 */
+.brand{display:flex;align-items:center;gap:8px;color:var(--text);}
+.brand-mark{color:var(--pri);display:flex;flex:none;}
+.brand-mark svg{width:22px;height:22px;}
+.brand-name{font-size:15px;font-weight:700;letter-spacing:.01em;}
+.ver-chip{margin-left:auto;font-size:10px;font-weight:600;color:var(--pri);border:1px solid var(--pri);border-radius:99px;padding:1px 7px;opacity:.9;white-space:nowrap;}
+.hero{display:flex;align-items:center;gap:20px;flex-wrap:wrap;background:linear-gradient(120deg,#12233a,#0f172a);border:1px solid var(--border);border-radius:12px;padding:16px 20px;margin-bottom:6px;}
+.hero-status{display:flex;align-items:center;gap:14px;min-width:210px;}
+.hero-dot{width:16px;height:16px;border-radius:50%;flex:none;background:#475569;}
+.hero-dot.dot-ok{background:var(--ok);box-shadow:0 0 12px var(--ok);}
+.hero-dot.dot-err{background:var(--err);box-shadow:0 0 12px var(--err);}
+.hero-state{font-size:22px;font-weight:800;line-height:1.2;}
+.hero-sub{font-size:12px;color:var(--sub);margin-top:3px;}
+.hero-metrics{display:flex;gap:28px;flex-wrap:wrap;margin-left:auto;}
+.hero-m .k{font-size:12px;color:var(--sub);margin-bottom:3px;}
+.hero-m .v{font-size:18px;font-weight:700;}
+.proto-bar{height:4px;border-radius:12px 12px 0 0;margin:-18px -20px 14px;}
+.quota-bar{height:6px;background:#0f172a;border:1px solid var(--border);border-radius:99px;overflow:hidden;margin-top:6px;max-width:320px;}
+.quota-fill{height:100%;border-radius:99px;}
+.chart-wrap{margin-top:14px;background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;}
+#trafficChart{width:100%;height:180px;display:block;margin-top:10px;}
+/* UI 创新（老板 2026-11-30）：导航图标 + 激活态左侧竖线；按钮 hover 上浮、焦点描边、主按钮渐变阴影 */
+.nav{display:flex;align-items:center;width:100%;text-align:left;background:transparent;color:var(--text);padding:10px 12px;border-radius:8px;font-size:14px;transition:background .15s,box-shadow .15s;}
+.nav svg{width:16px;height:16px;flex:none;margin-right:9px;}
 .nav:hover{background:#1e293b;opacity:1;}
-.nav.active{background:var(--pri);color:#0b1120;}
+.nav.active{background:var(--pri);color:#0b1120;box-shadow:inset 3px 0 0 rgba(11,17,32,.6);}
+.nav:focus-visible,button:focus-visible,input:focus-visible,textarea:focus-visible,select:focus-visible{outline:2px solid var(--pri);outline-offset:2px;}
+button{transition:opacity .15s,transform .15s,box-shadow .15s,background .15s;}
+button:hover{transform:translateY(-1px);}
+button:active{transform:translateY(0);}
+.b-pri{background:linear-gradient(180deg,#4cc3f9,#0ea5e9);box-shadow:0 2px 10px rgba(56,189,248,.3);}
+.card{transition:border-color .15s;}
+.card:hover{border-color:#3b4a61;}
 .nav-sep{height:1px;background:var(--border);margin:6px 4px;}
 .content{flex:1;min-width:0;}
 .page{width:100%;}
 .subtabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
 .subtab{background:#1e293b;color:var(--text);padding:8px 16px;}
 .subtab.active{background:var(--pri);color:#0b1120;}
-@media (max-width:820px){.layout{flex-direction:column;}.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;}.side-title{width:100%;}.nav{width:auto;flex:1 1 auto;text-align:center;}}
+@media (max-width:820px){.layout{flex-direction:column;}.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;}.side-title{width:100%;}.nav{width:auto;flex:1 1 auto;justify-content:center;}}
 </style>
 </head>
 <body>
@@ -4513,15 +4606,19 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 <div id="mainBox" class="wrap hidden">
 <div class="layout">
   <nav class="side" id="sideMenu">
-    <div class="side-title">lgw-box 面板</div>
-    <button class="nav active" data-page="dashboard">仪表盘</button>
-    <button class="nav" data-page="nodes">节点管理</button>
-    <button class="nav" data-page="users">用户管理</button>
-    <button class="nav" data-page="sub">订阅管理</button>
-    <button class="nav" data-page="cert">证书</button>
-    <button class="nav" data-page="relay">中继</button>
-    <button class="nav" data-page="traffic">流量统计</button>
-    <button class="nav" data-page="settings">系统设置</button>
+    <div class="side-title brand">
+      <span class="brand-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 11.5 12 4l9 7.5"/><path d="M5.5 10.5V20h13v-9.5"/><path d="M10 20v-5h4v5"/></svg></span>
+      <span class="brand-name">lgw-box</span>
+      <span class="ver-chip" id="sideVer">-</span>
+    </div>
+    <button class="nav active" data-page="dashboard"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>仪表盘</button>
+    <button class="nav" data-page="nodes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.5 10.8 16M15.8 7.5 13.2 16M8.5 6h7"/></svg>节点管理</button>
+    <button class="nav" data-page="users"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="3.5"/><path d="M5 20c1.5-3.5 4-5 7-5s5.5 1.5 7 5"/></svg>用户管理</button>
+    <button class="nav" data-page="sub"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 6 0l2-2a4 4 0 0 0-6-6l-1 1"/><path d="M14 10a4 4 0 0 0-6 0l-2 2a4 4 0 0 0 6 6l1-1"/></svg>订阅管理</button>
+    <button class="nav" data-page="cert"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.5 3 8 7 10 4-2 7-5.5 7-10V6z"/><path d="m9 12 2 2 4-4"/></svg>证书</button>
+    <button class="nav" data-page="relay"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 8h13l-3-3"/><path d="M20 16H7l3 3"/></svg>中继</button>
+    <button class="nav" data-page="traffic"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 20v-8"/><path d="M12 20V6"/><path d="M18 20v-5"/><path d="M3 20h18"/></svg>流量统计</button>
+    <button class="nav" data-page="settings"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 7h9M19 7h1M4 17h3M13 17h7"/><circle cx="16" cy="7" r="2.2"/><circle cx="10" cy="17" r="2.2"/></svg>系统设置</button>
     <div class="nav-sep"></div>
     <button class="nav" data-act="logout">退出登录</button>
   </nav>
@@ -4534,17 +4631,28 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <div style="font-size:12px;color:var(--sub);margin-top:4px;" id="dirInfo"></div>
       </div>
       <div class="flex">
-        <button class="b-ok" data-act="copy-all">一键复制整机分享内容</button>
+        <button class="b-sec" data-act="copy-all">一键复制整机分享内容</button>
         <button class="b-pri" data-act="restart-svc">合并并重启 sing-box</button>
         <button class="b-sec" id="modeBtn" data-act="toggle-mode">切换为 HTTP</button>
-        <button class="b-sec" data-act="logout">退出登录</button>
+      </div>
+    </div>
+    <div class="hero">
+      <div class="hero-status">
+        <span class="hero-dot" id="heroDot"></span>
+        <div>
+          <div class="hero-state" id="vState">-</div>
+          <div class="hero-sub">sing-box <span id="vVer">-</span> · 面板 <span id="vPanelVer">-</span></div>
+        </div>
+      </div>
+      <div class="hero-metrics">
+        <div class="hero-m"><div class="k">实时速率（上行 / 下行）</div><div class="v" id="heroRate">-</div></div>
+        <div class="hero-m"><div class="k">运行时间</div><div class="v" id="vUptime">-</div></div>
+        <div class="hero-m"><div class="k">今日流量（上行 / 下行）</div><div class="v" id="vTraffic">-</div></div>
       </div>
     </div>
     <div class="sec-h">服务状态</div>
     <div class="grid">
-      <div class="stat"><div class="k">sing-box 状态</div><div class="v" id="vState">-</div></div>
-      <div class="stat"><div class="k">核心版本</div><div class="v" id="vVer">-</div></div>
-      <div class="stat"><div class="k">面板版本</div><div class="v" id="vPanelVer">-</div></div>
+      <div class="stat"><div class="k">clash_api</div><div class="v" id="vClash">-</div></div>
       <div class="stat"><div class="k">面板访问模式</div><div class="v" id="vMode">-</div></div>
     </div>
     <div class="sec-h">节点总览</div>
@@ -4557,23 +4665,21 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div class="stat"><div class="k">CPU / 负载</div><div class="v" id="vCpu">-</div></div>
       <div class="stat"><div class="k">内存</div><div class="v" id="vMem">-</div></div>
       <div class="stat"><div class="k">磁盘</div><div class="v" id="vDisk">-</div></div>
-      <div class="stat"><div class="k">运行时间</div><div class="v" id="vUptime">-</div></div>
       <div class="stat"><div class="k">拥塞控制 & 缓冲</div><div class="v" id="vBbr">-</div></div>
     </div>
-    <div class="sec-h">证书与流量</div>
+    <div class="sec-h">证书</div>
     <div class="grid">
       <div class="stat"><div class="k">面板证书到期</div><div class="v" id="vCert">-</div></div>
-      <div class="stat"><div class="k">今日流量（上行 / 下行）</div><div class="v" id="vTraffic">-</div></div>
     </div>
-    <div id="ipWarn" class="hidden" style="margin-top:12px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;">公网 IP 获取失败，导出链接里还是 YOUR_SERVER_IP，导入后需手动改主机名；请检查 VPS 出网/DNS 后刷新页面。</div>
+    <div id="ipWarn" class="hidden" style="margin-top:12px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;">公网 IP 获取失败，导出链接里还是 YOUR_SERVER_IP，导入后需手动改主机名；请检查 VPS 出网/DNS 后重试。<span id="ipLastOk"></span> <button class="b-sec" data-act="retry-pubip" style="margin-left:8px;">重试获取</button></div>
   </div>
   <div class="card">
     <strong style="font-size:15px;">快捷入口</strong>
     <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">左侧菜单进入各功能页；常用操作：</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <button class="b-pri" data-act="goto-page" data-page="nodes" data-sub="nodes-add">新增节点</button>
-      <button class="b-pri" data-act="goto-page" data-page="sub">查看订阅地址 / 二维码</button>
-      <button class="b-pri" data-act="goto-page" data-page="traffic">查看流量</button>
+      <button class="b-sec" data-act="goto-page" data-page="nodes" data-sub="nodes-add">新增节点</button>
+      <button class="b-sec" data-act="goto-page" data-page="sub">查看订阅地址 / 二维码</button>
+      <button class="b-sec" data-act="goto-page" data-page="traffic">查看流量</button>
       <button class="b-sec" data-act="goto-page" data-page="settings">系统设置</button>
     </div>
   </div>
@@ -4585,17 +4691,26 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <strong style="font-size:15px;">流量监控（实时速率 · 连接数 · 累计）</strong>
         <div style="font-size:12px;color:var(--sub);margin-top:3px;">今日/当月/总计为面板累计（持久保存，重启不丢失）；速率每 5 秒刷新一次；下方可按周期查看累计（按日记账，保留 365 天）</div>
       </div>
-      <div style="font-size:12px;color:var(--sub);" id="trafficNote">clash_api 未连接</div>
+      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+        <div style="font-size:12px;color:var(--sub);text-align:right;">
+          <div id="trafficNote">clash_api 未连接</div>
+          <div id="trafficSync">最近一次成功同步：-</div>
+        </div>
+        <button class="b-sec" data-act="traffic-retry">重试连接</button>
+      </div>
     </div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px;">
-      <span style="font-size:13px;color:var(--sub);">统计周期：</span>
-      <button class="b-sec range-btn active" data-act="traffic-range" data-range="day">今日</button>
-      <button class="b-sec range-btn" data-act="traffic-range" data-range="week">本周</button>
-      <button class="b-sec range-btn" data-act="traffic-range" data-range="month">本月</button>
-      <button class="b-sec range-btn" data-act="traffic-range" data-range="total">总计</button>
-      <button class="b-sec range-btn" data-act="traffic-range" data-range="custom">自定义起始日</button>
-      <input type="date" id="rangeFrom" class="hidden" style="width:auto;max-width:180px;">
-      <button class="b-del" data-act="traffic-clear" style="margin-left:auto;">清空记录</button>
+    <div id="trafficDiag" class="hidden" style="margin-top:10px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;"></div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;justify-content:space-between;margin-top:14px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+        <span style="font-size:13px;color:var(--sub);">统计周期：</span>
+        <button class="b-sec range-btn active" data-act="traffic-range" data-range="day">今日</button>
+        <button class="b-sec range-btn" data-act="traffic-range" data-range="week">本周</button>
+        <button class="b-sec range-btn" data-act="traffic-range" data-range="month">本月</button>
+        <button class="b-sec range-btn" data-act="traffic-range" data-range="total">总计</button>
+        <button class="b-sec range-btn" data-act="traffic-range" data-range="custom">自定义起始日</button>
+        <input type="date" id="rangeFrom" class="hidden" style="width:auto;max-width:180px;">
+      </div>
+      <button class="b-del" data-act="traffic-clear">清空记录</button>
     </div>
     <div class="grid">
       <div class="stat"><div class="k">实时上行</div><div class="v" id="tUp">-</div></div>
@@ -4605,6 +4720,15 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div class="stat"><div class="k">当月流量（上行 / 下行）</div><div class="v" id="tMonth">-</div></div>
       <div class="stat"><div class="k">总计（上行 / 下行）</div><div class="v" id="tTotal">-</div></div>
       <div class="stat"><div class="k" id="tRangeK">周期累计（今日）</div><div class="v" id="tRange">-</div></div>
+    </div>
+    <div class="chart-wrap">
+      <div class="flex">
+        <strong style="font-size:13px;">每日流量趋势</strong>
+        <span style="font-size:12px;color:var(--sub);" id="chartRangeLbl">近 30 天</span>
+        <span style="font-size:12px;margin-left:auto;"><span style="color:#38bdf8;">━ 上行</span>　<span style="color:#22c55e;">━ 下行</span></span>
+      </div>
+      <canvas id="trafficChart"></canvas>
+      <div id="chartEmpty" class="hidden" style="text-align:center;color:var(--sub);font-size:12px;padding:70px 0;">暂无流量数据（有连接产生流量后显示）</div>
     </div>
     <div id="tByInbound" style="margin-top:10px;font-size:13px;color:var(--sub);"></div>
   </div>
@@ -4699,8 +4823,8 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   </div>
   <div class="page hidden" id="page-cert">
   <div class="card">
-    <details>
-      <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 应用后重启面板生效）</summary>
+      <strong style="font-size:15px;">面板 SSL 证书设置</strong>
+      <div style="font-size:12px;color:var(--sub);margin-top:3px;">上传 / 替换自定义证书路径 · 应用后重启面板生效</div>
       <div style="margin-top:12px;font-size:13px;color:var(--sub);background:#0f172a;padding:10px 14px;border-radius:8px;border:1px solid var(--border);">
         当前生效证书：<strong style="color:var(--text);" id="cSource">-</strong> | 主体：<code id="cSubj">-</code> | 到期：<code id="cExp">-</code>
       </div>
@@ -4709,7 +4833,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div style="margin-top:12px;font-size:13px;">
         <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
           <input type="checkbox" id="applyNodesChk" style="width:auto;margin-top:3px;">
-          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置；Reality 节点不参与，其 server_name 是握手目标站；无 TLS 的协议（如 Shadowsocks-2022）也不参与，其传输不走 TLS，换证书没有意义）<br><span style="color:var(--sub);font-size:12px;">不勾选时换证书仅对网页面板生效，节点配置完全不动。勾选只对下面三种方式（自动申请 / 方式 A / 方式 B）点按钮那一刻生效；证书已经在面板上了、只想补勾节点时，点下面的“把当前面板证书应用到勾选的节点”。</span></span>
+          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置）<br><span style="color:var(--sub);font-size:12px;">Reality 节点不参与（server_name 是握手目标站）；无 TLS 的协议（如 Shadowsocks-2022）也不参与。不勾选时换证书仅对网页面板生效，节点配置完全不动。勾选只对下面三种方式（自动申请 / 方式 A / 方式 B）点按钮那一刻生效；证书已经在面板上了、只想补勾节点时，点下面的“把当前面板证书应用到勾选的节点”。</span></span>
         </label>
         <div id="certNodeList" style="display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 0 26px;"></div>
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 0 26px;">
@@ -4725,7 +4849,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
             <label class="fld"><span class="fld-t">域名（单域名如 sub.example.com，或通配符 *.example.com）</span><input id="issueDomainIn" placeholder="域名，如 sub.example.com 或 *.example.com"></label>
             <label class="fld"><span class="fld-t">Cloudflare API Token（可选，填了走 DNS-01 验证）</span><input id="issueCfTokenIn" type="password" placeholder="Cloudflare API Token，留空走 HTTP-01" autocomplete="off"></label>
             <label class="fld"><span class="fld-t">注册邮箱（可选，Let's Encrypt 账号邮箱）</span><input id="issueEmailIn" placeholder="邮箱，如 you@example.com，留空用随机邮箱"></label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+            <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:auto;padding-top:8px;">
               <button class="b-pri" data-act="issue-cert" id="issueCertBtn">自动申请并应用</button>
               <span id="issueStatus" style="font-size:12px;color:var(--sub);"></span>
             </div>
@@ -4743,29 +4867,28 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
           <div style="display:flex;flex-direction:column;gap:8px;">
             <label class="fld"><span class="fld-t">证书公钥路径（服务器已有文件）</span><input id="certPathIn" placeholder="证书公钥路径，如 /etc/lgw-box/tls/sub.example.com.crt"></label>
             <label class="fld"><span class="fld-t">证书私钥路径（服务器已有文件）</span><input id="keyPathIn" placeholder="证书私钥路径，如 /etc/lgw-box/tls/sub.example.com.key"></label>
-            <div style="display:flex;gap:8px;flex-wrap:wrap;">
-              <button class="b-pri" data-act="apply-cert-path">校验并应用路径证书</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:auto;padding-top:8px;">
+              <button class="b-sec" data-act="apply-cert-path">校验并应用路径证书</button>
               <button class="b-sec" data-act="reset-self-cert">恢复默认自签证书</button>
             </div>
           </div>
         </div>
-        <div class="guide-box">
+        <div class="guide-box guide-box-wide">
           <h3>方式 B：选择本地证书文件上传 / 粘贴 PEM 内容</h3>
           <div style="display:flex;gap:14px;margin-bottom:8px;align-items:flex-end;flex-wrap:wrap;">
             <label class="fld"><span class="fld-t">① 证书公钥文件（.crt / .pem / .cer）</span>
-            <input type="file" accept=".crt,.pem,.cer" data-target="certPemIn" style="padding:4px;"></label>
+            <span class="file-btn"><input type="file" accept=".crt,.pem,.cer" data-target="certPemIn"><span class="file-btn-label">选择证书文件</span><span class="file-name">未选择文件</span></span></label>
             <label class="fld"><span class="fld-t">② 证书私钥文件（.key / .pem）</span>
-            <input type="file" accept=".key,.pem" data-target="keyPemIn" style="padding:4px;"></label>
+            <span class="file-btn"><input type="file" accept=".key,.pem" data-target="keyPemIn"><span class="file-btn-label">选择私钥文件</span><span class="file-name">未选择文件</span></span></label>
           </div>
           <div style="font-size:12px;color:var(--sub);margin-bottom:8px;">两个文件不要选反：公钥文件进上面证书框，私钥文件进下面私钥框；也可以直接在下方粘贴 PEM 内容。</div>
           <div style="display:flex;flex-direction:column;gap:8px;">
             <label class="fld"><span class="fld-t">证书 PEM 全文（公钥）</span><textarea id="certPemIn" rows="2" placeholder="粘贴证书全文 (-----BEGIN CERTIFICATE----- ...)"></textarea></label>
             <label class="fld"><span class="fld-t">私钥 PEM 全文（私钥）</span><textarea id="keyPemIn" rows="2" placeholder="粘贴私钥全文（PEM 格式）"></textarea></label>
-            <button class="b-pri" data-act="apply-cert-pem">校验并上传替换证书</button>
+            <button class="b-sec" data-act="apply-cert-pem">校验并上传替换证书</button>
           </div>
         </div>
       </div>
-    </details>
   </div>
   </div>
   <div class="page hidden" id="page-users">
@@ -4775,7 +4898,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <strong style="font-size:15px;">多协议同步用户管理（与 SSH 终端 `lgw` 命令实时互通）</strong>
         <div style="font-size:12px;color:var(--sub);margin-top:3px;">仅限字母/数字/下划线；默认同步全部协议，选某个协议时只加进该协议；「轮换密钥」只换选中协议里该用户的凭据</div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+      <div class="form-row" style="display:flex;gap:8px;align-items:flex-end;">
         <label class="fld"><span class="fld-t">用户名</span><input id="gName" placeholder="用户名 (如 phone / pad_1)" style="width:205px;"></label>
         <label class="fld"><span class="fld-t">自定义 UUID/密码（留空随机）</span><input id="gUuid" placeholder="自定义 UUID/密码 (留空随机)" style="width:225px;"></label>
         <label class="fld"><span class="fld-t">同步范围</span><select id="gScope" style="width:150px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"><option value="all">全部协议</option></select></label>
@@ -4904,6 +5027,10 @@ const CONFIGURED_BASE_PATH=/*__LGW_BASE_PATH__*/"";
 const BASE_PATH=(()=>{if(CONFIGURED_BASE_PATH)return CONFIGURED_BASE_PATH;let p=location.pathname;if(p.endsWith('/index.html'))p=p.slice(0,-'/index.html'.length);if(p.endsWith('/'))p=p.slice(0,-1);return p;})();
 function msg(t){const el=document.getElementById('toast');el.textContent=t;el.classList.remove('hidden');clearTimeout(window._tm);window._tm=setTimeout(()=>el.classList.add('hidden'),3600);}
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
+// UI 创新：6 协议专属配色（VLESS 天蓝 / HY2 紫 / Trojan 绿 / SS2022 橙 / TUIC 粉 / AnyTLS 青）
+const PROTO_COLOR={vless:'#38bdf8',hysteria2:'#a78bfa',trojan:'#22c55e',shadowsocks:'#fb923c',tuic:'#f472b6',anytls:'#2dd4bf'};
+function protoColor(t){if(!t)return '#38bdf8';const k=String(t).toLowerCase();if(k.indexOf('vless')===0)return PROTO_COLOR.vless;if(k==='ss2022')return PROTO_COLOR.shadowsocks;return PROTO_COLOR[k]||'#38bdf8';}
+function protoTag(t){const c=protoColor(t);return '<span class="tag tag-proto" style="color:'+c+';background:'+c+'26;border:1px solid '+c+'55">'+esc(t)+'</span>';}
 async function req(url,opt={}){
   const hdrs=Object.assign({'Content-Type':'application/json','X-Requested-With':'LgwBoxPanel'},opt.headers||{});
   const r=await fetch(BASE_PATH+url,Object.assign({},opt,{headers:hdrs}));
@@ -5047,7 +5174,7 @@ async function discoverCerts(){
   sel.onchange=()=>fill(Number(sel.value));
   // 优先与当前面板证书主体或已填域名匹配，其次按到期日最远（后端已按到期日排过序）
   let best=0;
-  const cur=(document.getElementById('cSubj').textContent||'').replace(/^CN\s*=\s*/,'').trim();
+  const cur=(document.getElementById('cSubj').textContent||'').replace(/^CN\\s*=\\s*/,'').trim();
   const typed=(document.getElementById('issueDomainIn').value||'').trim();
   const pref=[typed,cur];
   for(const p of pref){
@@ -5107,16 +5234,21 @@ async function refresh(){
     document.getElementById('mainBox').classList.remove('hidden');
     const s=d.status;
     document.getElementById('dirInfo').textContent='配置分片目录: '+s.frag_dir+' | 终端快捷调出命令: lgw';
-    document.getElementById('vState').innerHTML=s.active?'<span class="dot dot-ok"></span><span class="tag tag-ok">运行中 (Active)</span>':'<span class="dot dot-err"></span><span class="tag tag-err">未运行</span>';
+    // UI 创新：指挥台 hero——大圆点 + 大字状态（运行中绿 / 未运行红），版本进副行
+    const _hd=document.getElementById('heroDot');
+    if(_hd)_hd.className='hero-dot '+(s.active?'dot-ok':'dot-err');
+    document.getElementById('vState').textContent=s.active?'运行中':'未运行';
     document.getElementById('vVer').textContent=s.version;
     document.getElementById('vPanelVer').textContent=s.panel_version||'-';
+    const _sv=document.getElementById('sideVer');
+    if(_sv)_sv.textContent=/^\\d/.test(s.panel_version||'')?('v'+s.panel_version):(s.panel_version||'-');
     document.getElementById('vBbr').textContent=s.bbr;
     document.getElementById('vIp').textContent=s.public_ip;
     // 仪表盘新增：节点总览、系统资源、证书到期、今日流量速览（字段缺失时显示 '-'，不抛错）
     const _nodes=d.nodes||{};
     const _nps=_nodes.protocols||[];
     document.getElementById('vNodeCount').textContent='共 '+(_nodes.total??0)+' 个 · '+(_nodes.users??0)+' 个用户';
-    document.getElementById('vNodes').innerHTML=_nps.length?_nps.map(p=>'<span class="tag tag-proto" style="margin-right:6px;">'+esc(p.label)+'</span> ×'+p.count+' <span style="color:var(--sub);">端口 '+p.ports.join('、')+'</span>').join('<br>'):'暂无节点';
+    document.getElementById('vNodes').innerHTML=_nps.length?_nps.map(p=>protoTag(p.label)+' ×'+p.count+' <span style="color:var(--sub);">端口 '+p.ports.join('、')+'</span>').join('<br>'):'暂无节点';
     const _sys=d.system||{};
     document.getElementById('vCpu').textContent=_sys.cpu||'-';
     document.getElementById('vMem').textContent=_sys.memory||'-';
@@ -5130,8 +5262,11 @@ async function refresh(){
     // 公网 IP 拿不到时状态栏红色横幅（#41）
     window._pubIpFailed=(s.public_ip==='YOUR_SERVER_IP');
     document.getElementById('ipWarn').classList.toggle('hidden',!window._pubIpFailed);
+    // 总监 P0-2A：最近一次成功获取公网 IP 的时间（后端 public_ip_last_ok，缓存 mtime）
+    const _ipOk=document.getElementById('ipLastOk');
+    if(_ipOk)_ipOk.textContent=s.public_ip_last_ok?('最近一次成功获取：'+fmtSyncTime(s.public_ip_last_ok)):'从未成功获取过公网 IP';
     const _https = s.use_https !== false;
-    document.getElementById('vMode').innerHTML=_https?'<span class="tag tag-ok">HTTPS 加密</span>':'<span class="tag tag-warn">HTTP 明文（仅本机 127.0.0.1）</span>';
+    document.getElementById('vMode').innerHTML=_https?'<span class="pill pill-ok">HTTPS 加密</span>':'<span class="pill pill-warn">HTTP 明文（仅本机 127.0.0.1）</span>';
     document.getElementById('modeBtn').textContent=_https?'切换为 HTTP':'切换为 HTTPS';
     window._panelUseHttps=_https;
     window._panelPort=s.panel_port||2012;
@@ -5170,12 +5305,12 @@ async function refresh(){
       const _uibs=(d.inbounds||[]).filter(ib=>(ib.users||[]).length);
       uo.innerHTML=_uibs.length?_uibs.map(ib=>`
         <div style="padding:8px 0;border-bottom:1px solid var(--border);">
-          <strong>${esc(ib.tag)}</strong> <span class="tag tag-proto">${esc(ib.type)}</span>
+          <strong>${esc(ib.tag)}</strong> ${protoTag(ib.type)}
           <span style="color:var(--sub);font-size:12px;margin-left:8px;">端口 ${esc(ib.port)}${ib.security==='reality'?' · Reality':''}</span>
           <div style="margin-top:4px;display:flex;flex-direction:column;gap:4px;">
-            ${ib.users.map(u=>`<div><span>${esc(u.name)}</span> <code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code> <button class="b-sec" data-act="toggle-cred" style="padding:2px 8px;font-size:12px;">显示</button></div>`).join('')}
+            ${ib.users.map(u=>`<div><span>${esc(u.name)}</span> <code class="credCell" data-cred="${esc(u.credential)}" title="点击复制完整凭据">${esc(maskCred(u.credential))}</code> <button class="b-sec" data-act="toggle-cred">显示</button></div>`).join('')}
           </div>
-        </div>`).join(''):'<span style="color:var(--sub);">暂无用户，先在上方新增。</span>';
+        </div>`).join(''):'<div class="empty-state"><svg width="36" height="36" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M4 21c0-4 3.6-6.5 8-6.5s8 2.5 8 6.5"/></svg><div class="empty-title">暂无用户</div><div>先在上方新增一个用户，会同步到全部协议节点。</div><button class="b-pri" data-act="focus-add-user">去新增用户</button></div>';
     }
     // F6：中继入站下拉 + 中继列表
     const rlSel=document.getElementById('rlInbound');
@@ -5203,7 +5338,7 @@ async function refresh(){
     const box=document.getElementById('ibList');
     box.innerHTML='';
     if(!d.inbounds.length){
-      box.innerHTML='<div class="card" style="color:var(--sub);line-height:1.8;">当前还没有任何节点。<strong>零基础新手请直接点击上方「一键部署 Reality」按钮</strong>，3 秒即可生成免域名抗封锁节点！</div>';
+      box.innerHTML='<div class="card"><div class="empty-state"><svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M21 16V8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16z"/><path d="M3.3 7 12 12l8.7-5M12 22V12"/></svg><div class="empty-title">还没有任何节点</div><div>零基础新手直接一键部署 Reality，3 秒生成免域名抗封锁节点。</div><button class="b-pri" data-act="quick-create" data-proto="reality">去一键部署 Reality</button></div></div>';
       return;
     }
     d.inbounds.forEach(ib=>{
@@ -5222,25 +5357,29 @@ async function refresh(){
       const traf=ib.traffic||null;
       const trafTxt=traf?('上行 '+fmtBytes(traf.up)+' / 下行 '+fmtBytes(traf.down)):'-';
       const usedBytes=(traf?traf.up:0)+(traf?traf.down:0);
-      const quotaTxt=(meta.quota_bytes>0)?(fmtBytes(meta.quota_bytes)+'（已用 '+fmtBytes(usedBytes)+'）'):'不限';      const rows=ib.users.length?ib.users.map(u=>`
+      const quotaTxt=(meta.quota_bytes>0)?(fmtBytes(meta.quota_bytes)+'（已用 '+fmtBytes(usedBytes)+'）'):'不限';
+      const quotaPct=(meta.quota_bytes>0)?Math.min(100,Math.round(usedBytes/meta.quota_bytes*100)):0;
+      const pc=protoColor(ib.type);
+      const rows=ib.users.length?ib.users.map(u=>`
         <tr>
           <td><strong>${esc(u.name)}</strong></td>
-          <td><code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code>
-            <button class="b-sec" data-act="toggle-cred" style="margin-left:6px;padding:2px 8px;font-size:12px;">显示</button></td>
+          <td><code class="credCell" data-cred="${esc(u.credential)}" title="点击复制完整凭据">${esc(maskCred(u.credential))}</code>
+            <button class="b-sec" data-act="toggle-cred" style="margin-left:6px;">显示</button></td>
           <td>
             ${u.uri?`<button class="b-sec" data-act="copy-uri" data-uri="${esc(u.uri)}">复制节点链接</button>`:'-'}
             <button class="b-del" style="margin-left:6px;" data-act="del-user" data-prefix="${esc(u.prefix)}" data-cred="${esc(u.credential)}">删除用户</button>
           </td>
-        </tr>`).join(''):'<tr><td colspan="3" style="color:var(--sub);">暂无用户——点右上方「＋ 加用户」新增，或从用户管理页同步添加。</td></tr>';
+        </tr>`).join(''):'<tr><td colspan="3"><div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;color:var(--sub);font-size:13px;"><span>暂无用户</span><button class="b-sec" data-act="focus-add-user" data-tag="${esc(ib.tag)}">＋ 加用户</button><span>或从用户管理页同步添加</span></div></td></tr>';
       const el=document.createElement('div');
       el.className='card';
       if(!enabled)el.style.opacity='0.55';
       el.innerHTML=`
+        <div class="proto-bar" style="background:${pc}"></div>
         <div class="flex node-head">
           <div>
-            <span class="tag tag-proto">${esc(ib.type)}</span>
+            ${protoTag(ib.type)}
             <strong style="margin-left:8px;font-size:16px;">${esc(ib.tag)}</strong>
-            ${statusTag}
+            <span class="dot ${enabled?'dot-ok':'dot-err'}"></span>${statusTag}
             <span style="color:var(--sub);font-size:12px;margin-left:10px;">云安全组需放行: <strong>${fwProto} ${ib.port}</strong> | TLS: ${tlsTxt}${tlsNote} ${ib.sni?'('+esc(ib.sni)+')':''}${speedTxt}</span>
           </div>
           <div class="node-btns" style="display:flex;gap:8px;">
@@ -5253,6 +5392,7 @@ async function refresh(){
         <div style="font-size:12px;color:var(--sub);margin-top:8px;line-height:1.8;">
           ${meta.note?('备注：'+esc(meta.note)+' · '):''}流量上限：${quotaTxt} · 到期：${meta.expires?esc(meta.expires):'不过期'} · 累计流量：<span data-traffic-for="${esc(ib.tag)}">${trafTxt}</span>
         </div>
+        ${meta.quota_bytes>0?`<div class="quota-bar" title="已用 ${fmtBytes(usedBytes)} / 上限 ${fmtBytes(meta.quota_bytes)}"><div class="quota-fill" style="width:${quotaPct}%;background:${pc}"></div></div>`:''}
         <div class="table-wrap"><table>
           <thead><tr><th>用户名称</th><th>UUID / 密码</th><th style="width:220px;">操作</th></tr></thead>
           <tbody>${rows}</tbody>
@@ -5336,14 +5476,32 @@ async function clearTraffic(){
   msg(r.message||r.error);
   if(r.ok)refreshTraffic();
 }
+function fmtSyncTime(ts){
+  // 总监 P1-1：最近一次成功同步的时间戳（epoch 秒 → 本地时间），无记录显示 '-'
+  if(!ts)return '-';
+  return new Date(ts*1000).toLocaleString();
+}
+// 总监 P1-1：clash_api 断开时按原因给诊断引导（后端 /api/traffic 已回 reason）
+const _CLASH_DIAG={
+  down:'诊断：sing-box 未运行或未监听 9090。检查 00_base.json 的 experimental.clash_api 是否开启（端口 9090），或点仪表盘「重启服务」重建配置。',
+  auth:'诊断：面板密钥与 sing-box 配置的 clash_api secret 不一致。点仪表盘「重启服务」重建 sing-box 配置后重试。',
+  http:'诊断：clash_api 请求异常，检查 sing-box 状态（systemctl status sing-box）后重试。',
+  other:'诊断：检查 sing-box 状态（systemctl status sing-box）后重试。'
+};
 async function refreshTraffic(){
+  const _setClash=txt=>{const _v=document.getElementById('vClash');if(_v)_v.innerHTML=txt==='已连接'?'<span class="pill pill-ok">已连接</span>':txt==='未连接'?'<span class="pill pill-err">未连接</span>':'<span class="pill pill-mut">'+esc(txt)+'</span>';};
   try{
     const _rg=window._trafficRange||{range:'day',from:''};
     let _url='/api/traffic?range='+encodeURIComponent(_rg.range);
     if(_rg.range==='custom'&&_rg.from)_url+='&from='+encodeURIComponent(_rg.from);
     const d=await req(_url);
+    const _sync=document.getElementById('trafficSync');
+    const _diag=document.getElementById('trafficDiag');
+    if(_sync)_sync.textContent='最近一次成功同步：'+fmtSyncTime(d.last_ok);
     if(!d.available){
       document.getElementById('trafficNote').textContent='clash_api 不可用：'+(d.error||'未连接');
+      _setClash('未连接');
+      if(_diag){_diag.textContent=_CLASH_DIAG[d.reason]||_CLASH_DIAG.other;_diag.classList.remove('hidden');}
       document.getElementById('tUp').textContent='-';
       document.getElementById('tDown').textContent='-';
       document.getElementById('tConn').textContent='-';
@@ -5352,9 +5510,15 @@ async function refreshTraffic(){
       document.getElementById('tTotal').textContent='-';
       document.getElementById('tRange').textContent='-';
       document.getElementById('tByInbound').textContent='';
+      // clash_api 不可用时也要画流量图（无数据时显示“暂无流量数据”空态，不能一直空白）
+      window._trafficDays=d.days||{};
+      window._trafficDay={up:0,down:0};
+      drawTrafficChart();
       return;
     }
     document.getElementById('trafficNote').textContent='clash_api 已连接（127.0.0.1:9090）';
+    _setClash('已连接');
+    if(_diag)_diag.classList.add('hidden');
     document.getElementById('tUp').textContent=fmtRate(d.up);
     document.getElementById('tDown').textContent=fmtRate(d.down);
     document.getElementById('tConn').textContent=d.connections;
@@ -5368,15 +5532,81 @@ async function refreshTraffic(){
     document.getElementById('tRange').textContent=fmtBytes(_r.up)+' / '+fmtBytes(_r.down);
     const rows=Object.entries(d.by_inbound||{}).map(([k,v])=>esc(k)+'：上行 '+fmtBytes(v.up)+' / 下行 '+fmtBytes(v.down)).join('<br>');
     document.getElementById('tByInbound').innerHTML=rows?('按入站累计：<br>'+rows):'暂无分入站累计（有连接产生流量后显示）';
+    // UI 创新：指挥台实时速率 + 流量图数据（只读账本，统计逻辑不动）
+    const _hr=document.getElementById('heroRate');
+    if(_hr)_hr.textContent=fmtRate(d.up)+' / '+fmtRate(d.down);
+    window._trafficDays=d.days||{};
+    window._trafficDay={up:d.day_up||0,down:d.day_down||0};
+    drawTrafficChart();
     // 节点列表每行的累计流量也随 5 秒轮询刷新（无数据时不动）
     document.querySelectorAll('[data-traffic-for]').forEach(el=>{
       const _v=(d.by_inbound||{})[el.dataset.trafficFor];
       if(_v)el.textContent='上行 '+fmtBytes(_v.up)+' / 下行 '+fmtBytes(_v.down);
     });
-  }catch(e){}
+  }catch(e){
+    // 总监 P1-1：以前这里静默吞掉请求失败，用户只看到旧数。改为明示 + 可重试。
+    document.getElementById('trafficNote').textContent='流量接口请求失败（网络错误），请点「重试连接」';
+    const _v=document.getElementById('vClash');if(_v)_v.innerHTML='<span class="pill pill-mut">未知</span>';
+    const _diag=document.getElementById('trafficDiag');
+    if(_diag){_diag.textContent='诊断：面板到流量接口的请求失败，可能是面板正在重启或网络中断；等几秒后点「重试连接」。';_diag.classList.remove('hidden');}
+    // 请求失败也要画流量图（账本数据不动，无数据时显示空态）
+    drawTrafficChart();
+  }
+}
+// UI 创新：流量趋势图（canvas 折线，上行天蓝 / 下行绿；窗口跟随周期按钮，默认近 30 天）
+function drawTrafficChart(){
+  const cv=document.getElementById('trafficChart');
+  const em=document.getElementById('chartEmpty');
+  if(!cv)return;
+  // 流量页隐藏时 canvas 宽为 0，等切到流量页后由 5 秒轮询重画
+  const w=cv.clientWidth;
+  if(!w)return;
+  const days=window._trafficDays||{};
+  const rg=window._trafficRange||{range:'day',from:''};
+  // 窗口：默认/今日/本月→30 天，本周→14 天，总计→90 天，自定义→from 起
+  let n=30;
+  if(rg.range==='week')n=14;
+  else if(rg.range==='total')n=90;
+  const now=new Date();
+  const today=now.getFullYear()+'-'+String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
+  let from=null;
+  if(rg.range==='custom'&&rg.from)from=rg.from;
+  else{const d0=new Date(now.getTime()-(n-1)*86400000);from=d0.getFullYear()+'-'+String(d0.getMonth()+1).padStart(2,'0')+'-'+String(d0.getDate()).padStart(2,'0');}
+  // 拼序列：账本 + 今天（当日桶尚未归档，用 day_up/day_down 补）
+  const all={...days};
+  const td=window._trafficDay||{up:0,down:0};
+  if(!all[today])all[today]={up:td.up,down:td.down};
+  const keys=Object.keys(all).filter(k=>k>=from&&k<=today).sort();
+  const lbl=document.getElementById('chartRangeLbl');
+  if(lbl)lbl.textContent=rg.range==='custom'?('自 '+from+' 起'):('近 '+keys.length+' 天');
+  const dpr=window.devicePixelRatio||1;
+  const H=180;
+  cv.width=w*dpr;cv.height=H*dpr;
+  const ctx=cv.getContext('2d');
+  ctx.scale(dpr,dpr);
+  ctx.clearRect(0,0,w,H);
+  const ups=keys.map(k=>all[k].up||0), downs=keys.map(k=>all[k].down||0);
+  const maxV=Math.max(1,...ups,...downs);
+  const hasData=ups.some(v=>v>0)||downs.some(v=>v>0);
+  if(em)em.classList.toggle('hidden',hasData);
+  if(!hasData){cv.style.display='none';return;}
+  cv.style.display='block';
+  const L=8,R=8,T=10,B=18, iw=w-L-R, ih=H-T-B;
+  const X=i=>keys.length>1?L+iw*i/(keys.length-1):L+iw/2;
+  const Y=v=>T+ih*(1-v/maxV);
+  ctx.strokeStyle='rgba(195,206,222,.14)';ctx.lineWidth=1;
+  ctx.fillStyle='#c3cede';ctx.font='10px sans-serif';ctx.textAlign='left';
+  [0.5,1].forEach(f=>{const y=T+ih*(1-f);ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(w-R,y);ctx.stroke();});
+  ctx.fillText(fmtBytes(maxV),L+2,T+9);
+  ctx.textAlign='center';
+  const xi=[0,Math.floor((keys.length-1)/2),keys.length-1].filter((v,i,a)=>a.indexOf(v)===i);
+  xi.forEach(i=>{ctx.fillText(keys[i].slice(5),X(i),H-5);});
+  const line=(vals,color)=>{ctx.beginPath();vals.forEach((v,i)=>{const x=X(i),y=Y(v);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.strokeStyle=color;ctx.lineWidth=2;ctx.stroke();ctx.lineTo(X(vals.length-1),T+ih);ctx.lineTo(X(0),T+ih);ctx.closePath();ctx.fillStyle=color+'22';ctx.fill();};
+  line(downs,'#22c55e');
+  line(ups,'#38bdf8');
 }
 function maskSubUrl(url){
-  // CUE §4：订阅链接默认遮挡 token，只留前 8 位，其余打码；复制仍是完整链接
+  // 总监 P2-2：订阅链接默认遮挡 token，首尾各留 6 位，其余打码；复制仍是完整链接
   url=String(url);
   const i=url.indexOf('/sub/');
   if(i<0)return '••••••••';
@@ -5385,7 +5615,8 @@ function maskSubUrl(url){
   const q=rest.indexOf('?');
   const tok=q<0?rest:rest.slice(0,q);
   const suf=q<0?'':rest.slice(q);
-  return pre+tok.slice(0,8)+'…'+suf;
+  if(tok.length<=12)return pre+tok.slice(0,6)+'…'+suf;
+  return pre+tok.slice(0,6)+'…'+tok.slice(-6)+suf;
 }
 async function loadSubQr(el){
   // 二维码按需加载：优先用 dashboard 下发的 SVG（免单独请求，生产环境曾因单独拉取失败全挂）；
@@ -5401,6 +5632,9 @@ async function loadSubQr(el){
 async function renderSub(d){
   const box=document.getElementById('subList');
   if(!d.subscription||!d.subscription.urls){box.innerHTML='<span style="color:var(--sub);">订阅未就绪</span>';return;}
+  // 二维码“已隐藏”深色占位（淡淡的二维码轮廓图标 + 文字，不再是白底空盒子）；初始渲染与隐藏回填共用
+  const QR_HIDDEN='<div class="qr-hidden"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><path d="M14 14h3v3h-3zM20 14v.01M14 20v.01M20 20v.01"/></svg><span>二维码已隐藏</span><span>点击“显示”查看</span></div>';
+  window._qrHidden=QR_HIDDEN;
   // CUE §2（老板确认）：订阅链接用当前访问地址（location.origin+BASE_PATH），
   // 经域名访问就是域名 URL（证书可信），经 IP:2012 访问就是直连 URL；不再优先拼公网 IP
   const origin=location.origin;
@@ -5416,11 +5650,11 @@ async function renderSub(d){
     return `<div class="subBlock" data-key="${df.key}" style="margin-bottom:14px;">
       <div style="font-size:13px;margin-bottom:6px;">${esc(df.label)}</div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;">
-        <code class="subUrl" data-url="${esc(url)}" style="flex:1;min-width:260px;">${esc(maskSubUrl(url))}</code>
+        <code class="subUrl" data-url="${esc(url)}" style="flex:1;min-width:0;" title="点击复制完整订阅链接">${esc(maskSubUrl(url))}</code>
         <button class="b-sec" data-act="toggle-sub">显示</button>
         <button class="b-sec" data-act="copy-sub" data-url="${esc(url)}">复制链接</button>
       </div>
-      <div class="qrBox" data-key="${df.key}" data-url="${esc(url)}" style="margin-top:8px;background:#fff;padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;"><span style="color:#64748b;font-size:12px;">二维码已隐藏，点击“显示”查看</span></div>
+      <div class="qrBox" data-key="${df.key}" data-url="${esc(url)}" style="margin-top:8px;background:#0f172a;border:1px dashed var(--border);padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;">${QR_HIDDEN}</div>
     </div>`;
   }).join('');
 }
@@ -5647,10 +5881,10 @@ async function changePassword(){
   }
 }
 function maskCred(c){
-  // CUE §4：凭据默认遮挡，首尾各留 4 位便于区分；短凭据全打码
+  // 总监 P2-2：凭据默认遮挡，首尾各留 6 位便于区分；短凭据全打码
   c=String(c||'');
-  if(c.length<=8)return '••••••••';
-  return c.slice(0,4)+'••••'+c.slice(-4);
+  if(c.length<=12)return '••••••••';
+  return c.slice(0,6)+'••••'+c.slice(-6);
 }
 function updateScopeHint(){
   // CUE §3：表单上明确显示影响范围
@@ -5681,6 +5915,12 @@ function focusAddUser(tag){
 }
 // 事件委托（#25）：全站不用内联 onclick，凭据经 data-* + esc() 转义后由监听器读取，杜绝 onclick 属性注入
 document.addEventListener('click', async e=>{
+  // 总监 P2-2：点遮挡的凭据/订阅链接本身，直接复制完整内容并 Toast；按钮（显示/复制）走下方 data-act，不重复触发
+  const _cc=e.target.closest('.credCell,.subUrl');
+  if(_cc&&!e.target.closest('[data-act]')){
+    if(_cc.classList.contains('credCell')&&_cc.dataset.cred){cp(_cc.dataset.cred,'凭据已复制');return;}
+    if(_cc.classList.contains('subUrl')&&_cc.dataset.url){cp(_cc.dataset.url,'订阅链接已复制');return;}
+  }
   const el=e.target.closest('[data-act]');
   if(!el)return;
   const act=el.dataset.act;
@@ -5712,7 +5952,7 @@ document.addEventListener('click', async e=>{
     }else{
       codeEl.textContent=maskSubUrl(full);
       el.textContent='显示';
-      qrEl.innerHTML='<span style="color:#64748b;font-size:12px;">二维码已隐藏，点击“显示”查看</span>';
+      qrEl.innerHTML=window._qrHidden||'<span style="color:var(--sub);font-size:12px;">二维码已隐藏<br>点击“显示”查看</span>';
     }
   }
   else if(act==='toggle-cred'){
@@ -5731,6 +5971,8 @@ document.addEventListener('click', async e=>{
   else if(act==='toggle-node')toggleNode(el.dataset.file,el.dataset.tag,el.dataset.enabled);
   else if(act==='traffic-range')setTrafficRange(el.dataset.range);
   else if(act==='traffic-clear')clearTraffic();
+  else if(act==='traffic-retry')refreshTraffic();
+  else if(act==='retry-pubip')refresh();
   else if(act==='submit-edit')submitEdit();
   else if(act==='close-edit')closeEdit();
   else if(act==='copy-uri')cp(el.dataset.uri,'节点链接已复制，可直接导入客户端！');
@@ -5752,13 +5994,73 @@ document.addEventListener('click', e=>{
 });
 document.addEventListener('change', e=>{
   const el=e.target.closest('input[type=file][data-target]');
-  if(el)readLocalFile(el,el.dataset.target);
+  if(el){
+    // 自定义文件按钮：把选中的文件名写进按钮旁的 .file-name（原生控件已隐藏）
+    const fn=el.closest('.file-btn')?el.closest('.file-btn').querySelector('.file-name'):null;
+    if(fn&&el.files&&el.files[0])fn.textContent=el.files[0].name;
+    readLocalFile(el,el.dataset.target);
+  }
 });
 document.getElementById('pIn').addEventListener('keydown',e=>{if(e.key==='Enter')login();});
 document.getElementById('gScope').addEventListener('change',updateScopeHint);
 document.getElementById('rangeFrom').addEventListener('change',()=>{window._trafficRange={range:'custom',from:document.getElementById('rangeFrom').value};refreshTraffic();});
+window.addEventListener('resize',()=>{if(window._curPage==='traffic')drawTrafficChart();});
 document.getElementById('loginBtn').textContent = location.protocol==='https:' ? '安全登录 (HTTPS)' : '安全登录 (HTTP 明文)';
 refresh();
+</script>
+</body>
+</html>
+"""
+
+# 纯登录页（总监 P0-1）：未登录时只下发这一页，不加载后台主 App。
+# 里面没有任何管理界面结构、协议名与参数名；登录成功后跳回根路径再下发整页。
+# BASE_PATH 占位与 HTML_PAGE 同款写法，do_GET 下发时替换。
+LOGIN_PAGE = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>lgw-box · 登录</title>
+<style>
+:root{--bg:#0f172a;--card:#1e293b;--text:#e2e8f0;--sub:#94a3b8;--pri:#2563eb;--err:#ef4444;--border:#334155;}
+*{box-sizing:border-box;}
+body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 system-ui,-apple-system,"PingFang SC","Microsoft YaHei",sans-serif;}
+.card{max-width:390px;margin:95px auto;background:var(--card);border:1px solid var(--border);border-radius:12px;padding:24px;}
+h2{font-size:18px;margin:0 0 6px;}
+p{font-size:12px;color:var(--sub);margin:0 0 14px;}
+input{width:100%;padding:10px 12px;border-radius:8px;border:1px solid var(--border);background:#0f172a;color:var(--text);font-size:14px;}
+button{width:100%;border:none;border-radius:8px;padding:10px 14px;font-size:14px;font-weight:600;cursor:pointer;background:var(--pri);color:#fff;}
+.err{color:var(--err);font-size:13px;min-height:20px;margin-top:4px;}
+code{background:#0f172a;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;}
+</style>
+</head>
+<body>
+<div class="card">
+  <h2>lgw-box · 登录</h2>
+  <p>SSH 终端输入 <code>lgw</code> 选择 1 → 3 可随时重置密码</p>
+  <div style="display:flex;flex-direction:column;gap:12px;">
+    <input id="uIn" placeholder="管理员用户名 (默认 admin)" autocomplete="username">
+    <input id="pIn" type="password" placeholder="管理员密码" autocomplete="current-password">
+    <button id="loginBtn">安全登录</button>
+    <div class="err" id="lErr"></div>
+  </div>
+</div>
+<script>
+const BASE_PATH=/*__LGW_BASE_PATH__*/"";
+async function doLogin(){
+  const username=document.getElementById('uIn').value.trim();
+  const password=document.getElementById('pIn').value;
+  const err=document.getElementById('lErr');
+  try{
+    const r=await fetch(BASE_PATH+'/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'LgwBoxPanel'},body:JSON.stringify({username,password})});
+    const d=await r.json();
+    if(r.ok&&d.ok){location.href=BASE_PATH+'/';}
+    else{err.textContent=d.error||'登录失败';}
+  }catch(e){err.textContent='请求失败：'+e.message;}
+}
+document.getElementById('loginBtn').addEventListener('click',doLogin);
+document.getElementById('pIn').addEventListener('keydown',e=>{if(e.key==='Enter')doLogin();});
+document.getElementById('loginBtn').textContent=location.protocol==='https:'?'安全登录 (HTTPS)':'安全登录 (HTTP 明文)';
 </script>
 </body>
 </html>
@@ -5792,7 +6094,32 @@ class Handler(BaseHTTPRequestHandler):
             for k, v in headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(raw)
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(raw)
+
+    def reply_redirect(self, location: str):
+        """302 重定向（总监 P0-1 路由守卫用）：相对 Location，兼容反代子路径；
+        HEAD 请求只发响应头不发 body。"""
+        self.send_response(302)
+        self.send_header("Location", location)
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+
+    def reply_login_page(self):
+        """下发纯登录页（总监 P0-1）：不含任何管理界面结构与参数名。"""
+        page = LOGIN_PAGE.replace('/*__LGW_BASE_PATH__*/""', json.dumps(get_panel_base_path(), ensure_ascii=False))
+        raw = page.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")
+        self.end_headers()
+        if not getattr(self, "_head_only", False):
+            self.wfile.write(raw)
 
     def body_json(self) -> dict:
         try:
@@ -5841,9 +6168,26 @@ class Handler(BaseHTTPRequestHandler):
                 p = "/"
         self.path = urllib.parse.urlunsplit(("", "", p, parts.query, ""))
 
+    def do_HEAD(self):
+        # 总监 P0-3：HEAD 以前没实现，BaseHTTPRequestHandler 直接回 501。
+        # 与 GET 走同一路由、发同一响应头，只是不写 body。
+        self._head_only = True
+        try:
+            self.do_GET()
+        finally:
+            self._head_only = False
+
     def do_GET(self):
         self._norm_path()
+        if self.path == "/login":
+            # 总监 P0-1：/login 是未登录唯一入口；已登录则回根路径
+            if self.authed():
+                return self.reply_redirect("./")
+            return self.reply_login_page()
         if self.path == "/" or self.path.startswith("/index.html"):
+            # 总监 P0-1 路由守卫：未登录不下发整页源码，302 到 /login
+            if not self.authed():
+                return self.reply_redirect("login")
             # 第四批⑦：把配置的访问路径注入页面，BASE_PATH 优先用它；未配置时为空串，自动推导不变。
             page = HTML_PAGE.replace('/*__LGW_BASE_PATH__*/""', json.dumps(get_panel_base_path(), ensure_ascii=False))
             raw = page.encode("utf-8")
@@ -5855,7 +6199,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Referrer-Policy", "no-referrer")  # #78
             self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'")  # #78：页面全是内联脚本/样式，须放行 unsafe-inline
             self.end_headers()
-            self.wfile.write(raw)
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(raw)
             return
         _dash_parts = urllib.parse.urlsplit(self.path)
         if _dash_parts.path == "/api/dashboard":
@@ -5885,7 +6230,8 @@ class Handler(BaseHTTPRequestHandler):
             if fname:
                 self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
             self.end_headers()
-            self.wfile.write(body)
+            if not getattr(self, "_head_only", False):
+                self.wfile.write(body)
             return
         if self.path == "/api/traffic" or self.path.startswith("/api/traffic?"):
             if not self.authed():

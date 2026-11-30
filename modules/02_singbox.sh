@@ -158,11 +158,13 @@ def upsert($arr; $item; $key): [$arr[] | select(.[$key] != $item[$key])] + [$ite
 | .dns.rules = upsert(.dns.rules; {action:"route", rule_set:"geosite-geolocation-!cn", server:"dns_fakeip"}; "rule_set")
 | .dns.strategy //= "prefer_ipv4"
 | .dns.final //= "dns_proxy"
-| .route.rule_set = upsert(.route.rule_set // []; {tag:"geosite-cn", type:"remote", format:"binary", url:$u_cn, update_interval:"1d"}; "tag")
-| .route.rule_set = upsert(.route.rule_set; {tag:"geosite-geolocation-!cn", type:"remote", format:"binary", url:$u_ncn, update_interval:"1d"}; "tag")
-| .route.rule_set = upsert(.route.rule_set; {tag:"geoip-cn", type:"remote", format:"binary", url:$u_ipcn, update_interval:"1d"}; "tag")
-| .route.rule_set = upsert(.route.rule_set; {tag:"geoip-private", type:"remote", format:"binary", url:$u_ippriv, update_interval:"1d"}; "tag")
+| .route.rule_set = upsert(.route.rule_set // []; {tag:"geosite-cn", type:"remote", format:"binary", url:$u_cn, http_client:"direct-client", update_interval:"1d"}; "tag")
+| .route.rule_set = upsert(.route.rule_set; {tag:"geosite-geolocation-!cn", type:"remote", format:"binary", url:$u_ncn, http_client:"direct-client", update_interval:"1d"}; "tag")
+| .route.rule_set = upsert(.route.rule_set; {tag:"geoip-cn", type:"remote", format:"binary", url:$u_ipcn, http_client:"direct-client", update_interval:"1d"}; "tag")
+| .route.rule_set = upsert(.route.rule_set; {tag:"geoip-private", type:"remote", format:"binary", url:$u_ippriv, http_client:"direct-client", update_interval:"1d"}; "tag")
 | .route.default_domain_resolver //= "local"
+| .http_clients = upsert(.http_clients // []; {tag:"direct-client"}; "tag")
+| .route.default_http_client //= "direct-client"
 | .route.rules = (if ([.route.rules[]? | select(.port == 25 and .action == "reject")] | length) == 0 then (.route.rules // []) + [{port:25, action:"reject"}] else .route.rules end)
 | .route.rules = (if ([.route.rules[]? | select(.ip_is_private == true and .action == "reject")] | length) == 0 then .route.rules + [{ip_is_private:true, action:"reject"}] else .route.rules end)
 | .experimental.clash_api.external_controller = "127.0.0.1:9090"
