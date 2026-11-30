@@ -333,7 +333,14 @@ issue_acme_domain_cert() {
 
     if [[ ! -f "$HOME/.acme.sh/acme.sh" ]]; then
         msg_info "---> 正在安装 acme.sh..."
-        if ! curl -fsSL https://get.acme.sh | sh -s email="admin@${domain}" >/dev/null 2>&1; then
+        # 2026-11-30：注册邮箱随机写（别处一键申请 Let's Encrypt 都是随机邮箱），
+        # 格式 lgw-<16 位随机十六进制>@<域名>；用户填 *.example.com（要签通配符证书，
+        # DNS-01）时，拼邮箱前先去掉 "*."，通配符绝不进邮箱（否则存下 admin@*.xxx，
+        # 之后 Let's Encrypt 注册账号直接报 invalidContact（400））。证书本身仍可用通配符域名签。
+        local email_domain="${domain#\*.}"
+        local rand_hex
+        rand_hex="$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+        if ! curl -fsSL https://get.acme.sh | sh -s email="lgw-${rand_hex}@${email_domain}" >/dev/null 2>&1; then
             msg_err "安装 acme.sh 失败，请检查服务器访问 get.acme.sh 的网络。"
             return 1
         fi

@@ -33,7 +33,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -721,7 +721,14 @@ def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
         webroot = AGENT_BASE / "acme-webroot"
         env = dict(os.environ)
         env["HOME"] = str(Path.home())
-        issue_cmd = [acme, "--issue", "-d", domain, "-k", "ec-256", "--server", "letsencrypt"]
+        # 2026-11-30：显式带随机注册邮箱 --accountemail lgw-<16 位随机十六进制>@<domain>；
+        # 不带时 acme.sh 用 account.conf 里存的旧邮箱注册账号，服务器上那个可能是
+        # 装 acme.sh 时用通配符域名拼出来的 admin@*.xxx，Let's Encrypt 直接拒
+        # invalidContact（400）。随机部分用 secrets.token_hex(8) 真随机；
+        # domain 入口已过 _valid_issue_domain 校验（不含 *），拼出的邮箱一定合法。
+        _acme_mail = f"lgw-{secrets.token_hex(8)}@{domain}"
+        issue_cmd = [acme, "--issue", "-d", domain, "-k", "ec-256", "--server", "letsencrypt",
+                     "--accountemail", _acme_mail]
         if occupied:
             webroot.mkdir(parents=True, exist_ok=True)
             issue_cmd += ["--webroot", str(webroot)]
@@ -744,6 +751,12 @@ def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
             joined = "\n".join(tail)
             if "Timeout during connect" in joined or "Connection refused" in joined:
                 hint = "可能原因：Let's Encrypt 连不上本机 80 端口——云安全组未放行 TCP 80，或域名解析未生效。"
+            elif "invalidContact" in joined or "Wildcard domain names" in joined:
+                # 2026-11-30：acme.sh 存的注册邮箱带通配符域名（装 acme.sh 时用 *.xxx 拼的
+                # admin@*.xxx），Let's Encrypt 拒注册。现有证书未动。
+                hint = ("可能原因：acme.sh 存的 Let's Encrypt 注册邮箱带通配符域名，已失效。\n"
+                        "修复：终端执行 ~/.acme.sh/acme.sh --register-account -m lgw-$(openssl rand -hex 8)@<你的域名> 重新注册，"
+                        "再点一次申请。现有证书未动。")
             elif "Invalid response" in joined and occupied:
                 hint = ("可能原因：webroot 挑战文件没被 80 端口的服务 serve 出来。"
                         "若用 Caddy，请在对应站点加：\n"
@@ -1541,31 +1554,48 @@ def merge_and_validate() -> tuple[bool, str]:
     tmp_cfg = SB_WORK_DIR / f"config.tmp_check.{os.getpid()}.{secrets.token_hex(4)}.json"
     tmp_cfg.unlink(missing_ok=True)
 
+    # 节点停用：只把已启用的分片拷进临时目录再 merge（停用的不进合并配置，客户端连不上；
+    # 分片文件本身保留在原地，配置和用户都在）。不用改名/移文件，避免崩溃后丢节点；
+    # 也不往分片里写元数据——sing-box merge 对未知顶级键报 unknown field。
+    # 00_base.json 与非 *inbounds.json 的分片恒进；*inbounds.json 按元数据 enabled 过滤。
+    # shell 的 rebuild_and_restart_singbox 用同一规则（见 modules/02_singbox.sh），
+    # 否则 CLI 重建会把面板停用的节点重新带入。
+    _meta = _load_node_meta()
+    _merge_dir = SB_WORK_DIR / f"merge_frag.{os.getpid()}.{secrets.token_hex(4)}"
+    _merge_dir.mkdir(parents=True, exist_ok=True)
     try:
-        m = subprocess.run([sb, "merge", tmp_cfg.name, "-C", str(SB_FRAG_DIR), "-D", str(SB_WORK_DIR)], cwd=str(SB_WORK_DIR), capture_output=True, text=True, timeout=15)
-    except subprocess.TimeoutExpired:
-        tmp_cfg.unlink(missing_ok=True)
-        return False, "sing-box merge 超时（15 秒内未返回），请检查服务状态后重试"
-    if m.returncode != 0 or not tmp_cfg.is_file():
-        tmp_cfg.unlink(missing_ok=True)
-        return False, f"合并分片失败: {(m.stderr or m.stdout).strip()}"
+        for _jf in SB_FRAG_DIR.glob("*.json"):
+            if _jf.name == "00_base.json" or not _jf.name.endswith("inbounds.json"):
+                shutil.copy2(_jf, _merge_dir / _jf.name)
+            elif _node_meta_for(_jf.name, _meta)["enabled"]:
+                shutil.copy2(_jf, _merge_dir / _jf.name)
+        try:
+            m = subprocess.run([sb, "merge", tmp_cfg.name, "-C", str(_merge_dir), "-D", str(SB_WORK_DIR)], cwd=str(SB_WORK_DIR), capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            tmp_cfg.unlink(missing_ok=True)
+            return False, "sing-box merge 超时（15 秒内未返回），请检查服务状态后重试"
+        if m.returncode != 0 or not tmp_cfg.is_file():
+            tmp_cfg.unlink(missing_ok=True)
+            return False, f"合并分片失败: {(m.stderr or m.stdout).strip()}"
 
-    try:
-        c = subprocess.run([sb, "check", "-c", str(tmp_cfg), "-D", str(SB_WORK_DIR)], cwd=str(SB_WORK_DIR), capture_output=True, text=True, timeout=15)
-    except subprocess.TimeoutExpired:
-        tmp_cfg.unlink(missing_ok=True)
-        return False, "sing-box check 超时（15 秒内未返回），请检查服务状态后重试"
-    if c.returncode != 0:
-        tmp_cfg.unlink(missing_ok=True)
-        return False, f"sing-box 配置语法校验未通过: {(c.stderr or c.stdout).strip()}"
+        try:
+            c = subprocess.run([sb, "check", "-c", str(tmp_cfg), "-D", str(SB_WORK_DIR)], cwd=str(SB_WORK_DIR), capture_output=True, text=True, timeout=15)
+        except subprocess.TimeoutExpired:
+            tmp_cfg.unlink(missing_ok=True)
+            return False, "sing-box check 超时（15 秒内未返回），请检查服务状态后重试"
+        if c.returncode != 0:
+            tmp_cfg.unlink(missing_ok=True)
+            return False, f"sing-box 配置语法校验未通过: {(c.stderr or c.stdout).strip()}"
 
-    os.replace(tmp_cfg, SB_RUNTIME_JSON)
-    # merge 会把证书/私钥内联进 config.json（#73）：落盘后立即收紧权限，防同机其他用户读走私钥
-    try:
-        os.chmod(SB_RUNTIME_JSON, 0o600)
-    except Exception:
-        pass
-    return True, "OK"
+        os.replace(tmp_cfg, SB_RUNTIME_JSON)
+        # merge 会把证书/私钥内联进 config.json（#73）：落盘后立即收紧权限，防同机其他用户读走私钥
+        try:
+            os.chmod(SB_RUNTIME_JSON, 0o600)
+        except Exception:
+            pass
+        return True, "OK"
+    finally:
+        shutil.rmtree(_merge_dir, ignore_errors=True)
 
 
 def get_reality_pbk(priv_key: str) -> str:
@@ -2271,12 +2301,28 @@ _TRAFFIC_STATE = {"ts": None, "up": 0, "down": 0, "total_up": 0, "total_down": 0
                   "by_inbound": {}, "conn": {}, "core_total_up": 0, "core_total_down": 0,
                   "prev_core_up": None, "prev_core_down": None,
                   "day_up": 0, "day_down": 0, "month_up": 0, "month_down": 0,
-                  "day": "", "month": "", "_loaded": False}
+                  "day": "", "month": "", "_loaded": False,
+                  # 按日账本：{"YYYY-MM-DD": {"up": N, "down": N}}，只留最近 365 天；
+                  # 跨天时上一天的当日桶归档进来（不再丢），供周/自定义周期求和
+                  "days": {}}
 _TRAFFIC_FILE = PANEL_DIR / "traffic.json"
+_TRAFFIC_DAYS_KEEP = 365
+
+
+def _traffic_prune_days(st: dict) -> None:
+    """按日账本只留最近 365 天（_traffic_save 时调，字典 ≤365 项，开销可忽略）。"""
+    try:
+        cutoff = (datetime.now(timezone.utc).date() - timedelta(days=_TRAFFIC_DAYS_KEEP)).isoformat()
+        for k in [k for k in st.get("days", {}) if k < cutoff]:
+            del st["days"][k]
+    except Exception:
+        pass
 
 
 def _traffic_load():
-    """从磁盘恢复今日/当月/累计流量（T20261129-033 P0：面板重启不丢失；跨天/跨月时对应桶归零）。"""
+    """从磁盘恢复今日/当月/累计流量（T20261129-033 P0：面板重启不丢失；跨天/跨月时对应桶归零）。
+    旧格式平滑迁移：没有 "days" 字段的文件，把文件里当日桶按其 date 记一笔进账本；
+    文件 date 不是今天且当日桶非零时也归档（面板隔夜重启、来不及走跨天归档的情形），总计不丢。"""
     st = _TRAFFIC_STATE
     today = time.strftime("%Y-%m-%d", time.localtime())
     month = time.strftime("%Y-%m", time.localtime())
@@ -2288,6 +2334,24 @@ def _traffic_load():
         st["day_down"] = int(doc.get("day_down", 0) or 0) if doc.get("date") == today else 0
         st["month_up"] = int(doc.get("month_up", 0) or 0) if doc.get("month") == month else 0
         st["month_down"] = int(doc.get("month_down", 0) or 0) if doc.get("month") == month else 0
+        days = doc.get("days") or {}
+        if isinstance(days, dict):
+            st["days"] = {k: {"up": int(v.get("up", 0) or 0), "down": int(v.get("down", 0) or 0)}
+                          for k, v in days.items() if isinstance(v, dict)}
+        else:
+            st["days"] = {}
+        # 分入站累计也持久化（节点流量上限与单节点流量显示重启后不丢）
+        _bi = doc.get("by_inbound") or {}
+        if isinstance(_bi, dict):
+            st["by_inbound"] = {k: {"up": int(v.get("up", 0) or 0), "down": int(v.get("down", 0) or 0)}
+                                for k, v in _bi.items() if isinstance(v, dict)}
+        # 迁移/补归档：文件里的当日桶若属于过去某天，记进账本（不丢、不重复记今天）
+        fdate = doc.get("date") or ""
+        fup = int(doc.get("day_up", 0) or 0)
+        fdown = int(doc.get("day_down", 0) or 0)
+        if fdate and fdate != today and (fup or fdown):
+            st["days"].setdefault(fdate, {"up": fup, "down": fdown})
+        _traffic_prune_days(st)
     except Exception:
         pass
     st["day"] = today
@@ -2295,14 +2359,17 @@ def _traffic_load():
 
 
 def _traffic_save():
-    """把今日/当月/累计流量写盘（小文件，每 5 秒一次，可忽略）。"""
+    """把今日/当月/累计流量写盘（小文件，每 5 秒一次，可忽略）；按日账本一并写盘。"""
     try:
         st = _TRAFFIC_STATE
+        _traffic_prune_days(st)
         _TRAFFIC_FILE.write_text(json.dumps({
             "date": st.get("day", ""), "month": st.get("month", ""),
             "day_up": st["day_up"], "day_down": st["day_down"],
             "month_up": st["month_up"], "month_down": st["month_down"],
             "total_up": st["total_up"], "total_down": st["total_down"],
+            "days": st.get("days", {}),
+            "by_inbound": st.get("by_inbound", {}),
         }, ensure_ascii=False), encoding="utf-8")
         os.chmod(_TRAFFIC_FILE, 0o600)
     except Exception:
@@ -2353,7 +2420,58 @@ def _clash_get(path: str, timeout: int = 3):
     return urllib.request.urlopen(req, timeout=timeout)
 
 
-def traffic_snapshot() -> dict:
+def _traffic_range_summary(st: dict, range_name: str, from_date: str) -> dict | None:
+    """按统计周期汇总累计流量（供 /api/traffic?range=...）：
+    day=当日，week=本周（周一起），month=当月，total=总计，custom=从 from 起到今天。
+    day/month/total 直接用现有桶（语义不变）；week/custom 用按日账本 + 当日活桶求和。"""
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    days = st.get("days", {}) or {}
+    day_up = int(st.get("day_up", 0) or 0)
+    day_down = int(st.get("day_down", 0) or 0)
+
+    def _sum_days(start: str, end: str) -> tuple[int, int]:
+        up = down = 0
+        for k in sorted(days):
+            if start <= k <= end:
+                up += int(days[k].get("up", 0) or 0)
+                down += int(days[k].get("down", 0) or 0)
+        # 今天在活桶里，不在账本里；起止包含今天就加上
+        if start <= today <= end:
+            up += day_up
+            down += day_down
+        return up, down
+
+    if range_name == "day":
+        return {"range": "day", "from": today, "to": today, "up": day_up, "down": day_down}
+    if range_name == "month":
+        return {"range": "month", "from": today[:8] + "01", "to": today,
+                "up": int(st.get("month_up", 0) or 0), "down": int(st.get("month_down", 0) or 0)}
+    if range_name == "total":
+        return {"range": "total", "from": None, "to": today,
+                "up": int(st.get("total_up", 0) or 0), "down": int(st.get("total_down", 0) or 0)}
+    if range_name == "week":
+        # 本周一：today 减去 weekday（周一=0）
+        try:
+            d = datetime.strptime(today, "%Y-%m-%d").date()
+            mon = (d - timedelta(days=d.weekday())).isoformat()
+        except Exception:
+            mon = today
+        up, down = _sum_days(mon, today)
+        return {"range": "week", "from": mon, "to": today, "up": up, "down": down}
+    if range_name == "custom":
+        start = ""
+        try:
+            start = datetime.strptime(from_date or "", "%Y-%m-%d").date().isoformat()
+        except Exception:
+            start = ""
+        if not start or start > today:
+            start = today
+        up, down = _sum_days(start, today)
+        return {"range": "custom", "from": start, "to": today, "up": up, "down": down}
+    return None
+
+
+def traffic_snapshot(range_name: str = None, from_date: str = None) -> dict:
     """/traffic 读一行实时速率 + /connections 拿连接数与各连接入站标签；
     clash_api 不可用时返回 available=False，不抛 500。"""
     try:
@@ -2397,6 +2515,12 @@ def traffic_snapshot() -> dict:
         today = time.strftime("%Y-%m-%d", time.localtime(now))
         month = time.strftime("%Y-%m", time.localtime(now))
         if st.get("day") != today:
+            # 跨天归档：上一天的当日桶先记进按日账本（不丢），再清零
+            old_day = st.get("day") or ""
+            if old_day and (st.get("day_up") or st.get("day_down")):
+                st.setdefault("days", {})[old_day] = {"up": int(st["day_up"] or 0),
+                                                      "down": int(st["day_down"] or 0)}
+                _traffic_prune_days(st)
             st["day"] = today
             st["day_up"] = 0
             st["day_down"] = 0
@@ -2445,14 +2569,94 @@ def traffic_snapshot() -> dict:
                     e["down"] += dd
             seen[cid] = (cu, cd)
         st["conn"] = seen
+        # 配额/到期自动停用：有节点被停用时后台合并+重启（不阻塞本次流量响应）。
+        # 注意：流量只在面板打开时采样，未打开时不执行——与流量统计本身的采样约束一致。
+        _auto = _check_node_auto_disable(st["by_inbound"])
+        if _auto:
+            def _bg_restart():
+                with _CONFIG_LOCK:
+                    _restart_after_merge()
+            threading.Thread(target=_bg_restart, daemon=True).start()
         _traffic_save()
-        return {"ok": True, "available": True, "up": up, "down": down,
-                "connections": len(conns),
-                "total_up": st["total_up"], "total_down": st["total_down"],
-                "day_up": st["day_up"], "day_down": st["day_down"],
-                "month_up": st["month_up"], "month_down": st["month_down"],
-                "core_total_up": st["core_total_up"], "core_total_down": st["core_total_down"],
-                "by_inbound": {k: dict(v) for k, v in st["by_inbound"].items()}}
+        out = {"ok": True, "available": True, "up": up, "down": down,
+               "connections": len(conns),
+               "total_up": st["total_up"], "total_down": st["total_down"],
+               "day_up": st["day_up"], "day_down": st["day_down"],
+               "month_up": st["month_up"], "month_down": st["month_down"],
+               "core_total_up": st["core_total_up"], "core_total_down": st["core_total_down"],
+               "by_inbound": {k: dict(v) for k, v in st["by_inbound"].items()}}
+        # 周期汇总（无参数时不加 "range" 键，返回形状不变）
+        if range_name:
+            _rs = _traffic_range_summary(st, range_name, from_date)
+            if _rs is not None:
+                out["range"] = _rs
+        return out
+
+
+def _check_node_auto_disable(by_inbound: dict) -> list:
+    """配额/到期自动停用（流量页 5 秒采样时调，调用方传分入站累计）：
+    对已启用节点，若已用流量（分入站累计，上行+下行）≥ 流量上限，或今天已过到期日，
+    则把元数据 enabled 改 false 并打上原因标记（auto_disabled: quota/expired），
+    返回被停用的分片名列表；调用方负责合并+重启。无事返回 []。
+    到期日当天仍有效（today > expires 才停用）；quota_bytes 0=不限。"""
+    if not SB_FRAG_DIR.is_dir():
+        return []
+    today = time.strftime("%Y-%m-%d", time.localtime())
+    meta = _load_node_meta()
+    changed = []
+    dirty = False
+    for jf in sorted(SB_FRAG_DIR.glob("*inbounds.json")):
+        m = _node_meta_for(jf.name, meta)
+        if not m["enabled"]:
+            continue
+        try:
+            tag = json.loads(jf.read_text(encoding="utf-8")).get("inbounds", [{}])[0].get("tag", "")
+        except Exception:
+            continue
+        reason = ""
+        quota = m["quota_bytes"]
+        if quota > 0:
+            t = (by_inbound or {}).get(tag) or {}
+            used = int(t.get("up", 0) or 0) + int(t.get("down", 0) or 0)
+            if used >= quota:
+                reason = "quota"
+        if not reason and m["expires"]:
+            try:
+                exp = datetime.strptime(m["expires"], "%Y-%m-%d").date().isoformat()
+                if today > exp:
+                    reason = "expired"
+            except Exception:
+                pass
+        if reason:
+            cur = dict(meta.get(jf.name) or {})
+            cur["enabled"] = False
+            cur["auto_disabled"] = reason
+            meta[jf.name] = cur
+            changed.append(jf.name)
+            dirty = True
+    if dirty:
+        _save_node_meta(meta)
+    return changed
+
+
+def _traffic_clear() -> None:
+    """清空流量累计记录（POST /api/traffic/clear）：当日/当月/总计三个桶、按日账本、
+    分入站累计全部归零并写盘。只清面板的累计记录：实时速率、sing-box 核心计数
+    （prev_core_* 基线保留，清空后新流量照常累计，不丢）和当前连接表不动。"""
+    with _TRAFFIC_LOCK:
+        st = _TRAFFIC_STATE
+        if not st.get("_loaded"):
+            _traffic_load()
+            st["_loaded"] = True
+        st["day_up"] = 0
+        st["day_down"] = 0
+        st["month_up"] = 0
+        st["month_down"] = 0
+        st["total_up"] = 0
+        st["total_down"] = 0
+        st["days"] = {}
+        st["by_inbound"] = {}
+        _traffic_save()
 
 
 # ==================== 健康检查（F7）====================
@@ -2527,6 +2731,89 @@ def _save_relays(doc: dict):
     PANEL_DIR.mkdir(parents=True, exist_ok=True)
     RELAY_META_FILE.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
     os.chmod(RELAY_META_FILE, 0o600)
+
+
+# ==================== 节点元数据（启用/流量上限/备注/到期）====================
+# 元数据存在独立 sidecar 文件 node_meta.json（按分片文件名键入），绝不写进分片 JSON：
+# sing-box merge 对分片里的未知顶级键报 unknown field（实测 _lgw_meta 直接 FATAL），
+# 所以分片文件本身只含协议配置。旧分片无元数据时全部按默认处理（已启用、不限制、无备注、不过期）。
+NODE_META_FILE = PANEL_DIR / "node_meta.json"
+
+
+def _load_node_meta() -> dict:
+    try:
+        if NODE_META_FILE.is_file():
+            doc = json.loads(NODE_META_FILE.read_text(encoding="utf-8"))
+            if isinstance(doc, dict):
+                return doc
+    except Exception:
+        pass
+    return {}
+
+
+def _save_node_meta(doc: dict):
+    PANEL_DIR.mkdir(parents=True, exist_ok=True)
+    NODE_META_FILE.write_text(json.dumps(doc, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.chmod(NODE_META_FILE, 0o600)
+
+
+def _node_meta_for(fname: str, meta: dict | None = None) -> dict:
+    """取某分片的节点元数据（带默认值）；meta 为已读入的整表，省得反复读盘。
+    enabled 默认 True；quota_bytes 0=不限；expires ""=不过期；
+    auto_disabled ""=非自动停用，"quota"=流量用完，"expired"=已到期。"""
+    m = (meta or {}).get(fname) or {}
+    if not isinstance(m, dict):
+        m = {}
+    try:
+        quota = int(m.get("quota_bytes", 0) or 0)
+    except Exception:
+        quota = 0
+    return {"enabled": m.get("enabled", True) is not False,
+            "quota_bytes": max(0, quota),
+            "auto_disabled": str(m.get("auto_disabled", "") or ""),
+            "note": str(m.get("note", "") or "")[:200],
+            "expires": str(m.get("expires", "") or "")}
+
+
+def _any_enabled_inbound() -> bool:
+    """是否还有已启用的节点分片（停用最后一个节点时停服务用）。"""
+    if not SB_FRAG_DIR.is_dir():
+        return False
+    meta = _load_node_meta()
+    for jf in SB_FRAG_DIR.glob("*inbounds.json"):
+        if _node_meta_for(jf.name, meta)["enabled"]:
+            return True
+    return False
+
+
+def _restart_after_merge() -> tuple[bool, str]:
+    """合并后重启：有启用节点则 restart；一个不剩则 stop 服务并删运行时配置
+    （与删最后一个节点同款处理）。供节点停用/启用与配额自动停用调用。"""
+    ok, msg = merge_and_validate()
+    if not ok:
+        return False, msg
+    if _any_enabled_inbound():
+        ok_s, err_s = control_singbox("restart")
+        return (ok_s, "已合并并重启 sing-box" if ok_s else f"重启失败：{err_s}")
+    control_singbox("stop")
+    SB_RUNTIME_JSON.unlink(missing_ok=True)
+    return True, "已合并，全部节点已停用，sing-box 服务已停止"
+
+
+def _set_node_meta(fname: str, **kw) -> dict:
+    """写某分片的节点元数据（只改给出的键），返回写后该分片的元数据（带默认值）。"""
+    meta = _load_node_meta()
+    cur = dict(meta.get(fname) or {})
+    if not isinstance(cur, dict):
+        cur = {}
+    for k, v in kw.items():
+        if v is None:
+            cur.pop(k, None)
+        else:
+            cur[k] = v
+    meta[fname] = cur
+    _save_node_meta(meta)
+    return _node_meta_for(fname, meta)
 
 
 def _relay_outbound(rel: dict) -> dict:
@@ -2710,6 +2997,26 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
     fields = payload.get("fields") or {}
     if not isinstance(fields, dict) or not fields:
         return False, "没有要改的字段"
+    # 节点元数据（备注/流量上限/到期日）：只写 sidecar，不动分片；只改这些时不重启
+    meta_kw = {}
+    if "note" in fields:
+        meta_kw["note"] = str(fields.get("note") or "")[:200]
+    if "quota_bytes" in fields:
+        try:
+            _q = int(fields.get("quota_bytes") or 0)
+        except Exception:
+            return False, "流量上限须为数字（字节）"
+        if _q < 0:
+            return False, "流量上限不能为负数"
+        meta_kw["quota_bytes"] = _q
+    if "expires" in fields:
+        _exp = str(fields.get("expires") or "").strip()
+        if _exp:
+            try:
+                _exp = datetime.strptime(_exp, "%Y-%m-%d").date().isoformat()
+            except Exception:
+                return False, "到期日格式须为 YYYY-MM-DD（如 2026-12-31），留空为不过期"
+        meta_kw["expires"] = _exp
     doc = json.loads(target.read_text(encoding="utf-8"))
     ib = doc["inbounds"][0]
     proto = ib.get("type", "")
@@ -2783,12 +3090,21 @@ def edit_inbound_node(payload: dict) -> tuple[bool, str]:
                 for u in users:
                     u["password"] = new_pwd
                 changed.append(f"已为 {len(users)} 个用户更换密码")
-        if not changed:
+        # 节点元数据（备注/流量上限/到期日）：只写 sidecar，不动分片；只改这些时不重启
+        _meta_changed = []
+        if meta_kw:
+            _set_node_meta(fname, **meta_kw)
+            _meta_changed.append("备注/上限/到期日已保存")
+        if not changed and not _meta_changed:
             return False, "没有有效的改动"
-        target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        if changed:
+            target.write_text(json.dumps(doc, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     except Exception as exc:
         target.write_bytes(bak)
         return False, f"编辑异常，已回滚：{exc}"
+    if not changed:
+        # 只改了元数据：不合并、不重启
+        return True, f"节点 [{tag}] 已更新：" + "；".join(_meta_changed) + "（未重启）。"
     ok, msg = merge_and_validate()
     if not ok:
         target.write_bytes(bak)
@@ -3237,6 +3553,66 @@ def delete_inbound_node(payload: dict) -> tuple[bool, str]:
     return True, f"已删除节点 [{fname}] 并平滑重启 sing-box{_relay_note}"
 
 
+def toggle_inbound_node(payload: dict) -> tuple[bool, str]:
+    """启用/停用节点：只改元数据 enabled（分片文件不动），然后合并+重启
+    （全部停用时停服务，与删最后一个节点同款处理）。重新启用时清掉自动停用标记。
+    合并/重启失败时回滚元数据并尽力恢复旧配置。"""
+    fname = Path(payload.get("file", "")).name
+    if not fname.endswith("inbounds.json"):
+        return False, "非法文件名"
+    target = (SB_FRAG_DIR / fname).resolve()
+    if target.parent != SB_FRAG_DIR.resolve() or not target.is_file():
+        return False, "节点文件不存在"
+    enabled = payload.get("enabled")
+    if not isinstance(enabled, bool):
+        return False, "enabled 须为 true/false"
+    try:
+        tag = json.loads(target.read_text(encoding="utf-8")).get("inbounds", [{}])[0].get("tag", fname)
+    except Exception:
+        tag = fname
+    _set_node_meta(fname, enabled=enabled, auto_disabled="")
+    ok, msg = _restart_after_merge()
+    if not ok:
+        _set_node_meta(fname, enabled=not enabled, auto_disabled="")
+        _restart_after_merge()
+        return False, f"操作失败，已回滚：{msg}"
+    return True, f"节点 [{tag}] 已{'启用' if enabled else '停用'}：{msg}"
+
+
+def set_inbound_meta(payload: dict) -> tuple[bool, str]:
+    """改节点元数据（备注/流量上限/到期日）：只写 sidecar，不动分片、不重启。
+    quota_bytes 0=不限；expires ""=不过期；note 最长 200 字。"""
+    fname = Path(payload.get("file", "")).name
+    if not fname.endswith("inbounds.json"):
+        return False, "非法文件名"
+    target = (SB_FRAG_DIR / fname).resolve()
+    if target.parent != SB_FRAG_DIR.resolve() or not target.is_file():
+        return False, "节点文件不存在"
+    kw = {}
+    if "note" in payload:
+        kw["note"] = str(payload.get("note") or "")[:200]
+    if "quota_bytes" in payload:
+        try:
+            q = int(payload.get("quota_bytes") or 0)
+        except Exception:
+            return False, "流量上限须为数字（字节）"
+        if q < 0:
+            return False, "流量上限不能为负数"
+        kw["quota_bytes"] = q
+    if "expires" in payload:
+        exp = str(payload.get("expires") or "").strip()
+        if exp:
+            try:
+                exp = datetime.strptime(exp, "%Y-%m-%d").date().isoformat()
+            except Exception:
+                return False, "到期日格式须为 YYYY-MM-DD（如 2026-12-31），留空为不过期"
+        kw["expires"] = exp
+    if not kw:
+        return False, "没有要改的字段"
+    _set_node_meta(fname, **kw)
+    return True, "节点备注/上限/到期日已保存（不重启，立即生效）"
+
+
 def _panel_cert_is_self_signed() -> bool:
     """面板证书是否为内置自签证书：读 cert_meta.json 的 mode 字段（显式标记，#71）。
     无元数据时（旧版本生成的证书）按自签处理，保持旧行为。"""
@@ -3384,6 +3760,147 @@ def get_panel_version() -> str:
     return "未知"
 
 
+def _fmt_bytes(n) -> str:
+    """字节数 → 人类可读（B/KB/MB/GB/TB），仪表盘系统资源展示用。"""
+    try:
+        n = float(n)
+    except Exception:
+        return "-"
+    if n < 0:
+        return "-"
+    for unit in ("B", "KB", "MB", "GB", "TB"):
+        if n < 1024 or unit == "TB":
+            return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} TB"
+
+
+def _fmt_uptime(seconds) -> str:
+    """秒 → 运行时间（X天Y小时 / X小时Y分 / X分），不可用返回 None。"""
+    try:
+        s = int(float(seconds))
+    except Exception:
+        return None
+    if s < 0:
+        return None
+    d, s = divmod(s, 86400)
+    h, s = divmod(s, 3600)
+    m = s // 60
+    if d:
+        return f"{d}天{h}小时"
+    if h:
+        return f"{h}小时{m}分"
+    return f"{m}分"
+
+
+def _sys_resources() -> dict:
+    """系统资源（仪表盘“服务器”区）：运行时间、内存、磁盘、CPU/负载；缺失返回 None，前端显示 '-'。"""
+    uptime = None
+    try:
+        uptime = _fmt_uptime(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+    except Exception:
+        pass
+    mem_total = mem_avail = None
+    try:
+        for ln in Path("/proc/meminfo").read_text(encoding="utf-8").splitlines():
+            if ln.startswith("MemTotal:"):
+                mem_total = int(ln.split()[1]) * 1024
+            elif ln.startswith("MemAvailable:"):
+                mem_avail = int(ln.split()[1]) * 1024
+    except Exception:
+        pass
+    memory = None
+    memory_pct = None
+    if mem_total:
+        mem_used = max(0, mem_total - (mem_avail or 0))
+        memory_pct = round(mem_used / mem_total * 100, 1)
+        memory = f"{_fmt_bytes(mem_used)} / {_fmt_bytes(mem_total)}（{memory_pct}%）"
+    disk = None
+    disk_pct = None
+    try:
+        du = shutil.disk_usage(str(AGENT_BASE))
+        disk_pct = round(du.used / du.total * 100, 1) if du.total else None
+        disk = f"{_fmt_bytes(du.used)} / {_fmt_bytes(du.total)}（{disk_pct}%）"
+    except Exception:
+        pass
+    cpu = None
+    try:
+        ncpu = os.cpu_count() or 0
+        loads = os.getloadavg() if hasattr(os, "getloadavg") else None
+        if ncpu and loads:
+            cpu = f"{ncpu} 核 · 负载 {loads[0]:.2f} / {loads[1]:.2f} / {loads[2]:.2f}"
+        elif ncpu:
+            cpu = f"{ncpu} 核"
+    except Exception:
+        pass
+    return {"uptime": uptime, "memory": memory, "memory_pct": memory_pct,
+            "disk": disk, "disk_pct": disk_pct, "cpu": cpu}
+
+
+_PROTO_LABEL = {"vless": "VLESS", "hysteria2": "Hysteria2", "shadowsocks": "SS2022",
+                "tuic": "TUIC", "trojan": "Trojan", "anytls": "AnyTLS"}
+_PROTO_ORDER = ["VLESS Reality", "VLESS TLS", "Hysteria2", "SS2022", "TUIC", "Trojan", "AnyTLS"]
+
+
+def _node_summary(inbounds: list) -> dict:
+    """节点总览（仪表盘“节点总览”区）：总数、总用户数、按协议分组（只列已部署的，带端口）。"""
+    groups = {}
+    users = 0
+    for ib in inbounds:
+        users += len(ib.get("users") or [])
+        t = ib.get("type", "")
+        label = _PROTO_LABEL.get(t, t or "未知")
+        if t == "vless":
+            label = "VLESS Reality" if ib.get("security") == "reality" else "VLESS TLS"
+        g = groups.setdefault(label, {"label": label, "count": 0, "ports": []})
+        g["count"] += 1
+        p = ib.get("port")
+        if isinstance(p, int) and p not in g["ports"]:
+            g["ports"].append(p)
+    protocols = [groups[k] for k in _PROTO_ORDER if k in groups]
+    protocols += [v for k, v in groups.items() if k not in _PROTO_ORDER]
+    for g in protocols:
+        g["ports"] = sorted(g["ports"])
+    return {"total": len(inbounds), "users": users, "protocols": protocols}
+
+
+def _traffic_today() -> dict:
+    """仪表盘今日流量速览：先采样一次（仪表盘自己的 5 秒轮询驱动采样，不依赖流量页打开——
+    只开仪表盘时流量页不采样，之前这里永远是 '-'），再读当日桶。clash_api 不可用时
+    采样失败，返回上次已持久化的当日数（available 按 traffic.json 的 date 判断）；
+    当天无记录时 available=False，前端显示 '-'。"""
+    try:
+        traffic_snapshot()
+    except Exception:
+        pass
+    with _TRAFFIC_LOCK:
+        st = _TRAFFIC_STATE
+        if not st.get("_loaded"):
+            _traffic_load()
+            st["_loaded"] = True
+        today = time.strftime("%Y-%m-%d", time.localtime())
+        up = int(st.get("day_up", 0) or 0)
+        down = int(st.get("day_down", 0) or 0)
+        available = False
+        try:
+            doc = json.loads(_TRAFFIC_FILE.read_text(encoding="utf-8"))
+            available = doc.get("date") == today
+        except Exception:
+            available = False
+        return {"up": up, "down": down, "available": available}
+
+
+def _traffic_by_inbound() -> dict:
+    """分入站累计流量（节点列表/仪表盘单节点流量显示）：优先读内存态（5 秒采样已在更新），
+    未加载时从 traffic.json 读盘；没有数据返回 {}。键为入站标签，值为 {"up","down"}。"""
+    with _TRAFFIC_LOCK:
+        st = _TRAFFIC_STATE
+        if not st.get("_loaded"):
+            _traffic_load()
+            st["_loaded"] = True
+        return {k: dict(v) for k, v in (st.get("by_inbound") or {}).items()}
+
+
 def collect_dashboard(pub: str = "") -> dict:
     pub_ip = get_public_ip()
     active = is_singbox_active()
@@ -3410,6 +3927,8 @@ def collect_dashboard(pub: str = "") -> dict:
 
     load = os.getloadavg() if hasattr(os, "getloadavg") else (0.0, 0.0, 0.0)
     inbounds = []
+    _node_meta = _load_node_meta()
+    _traf = _traffic_by_inbound()
 
     if SB_FRAG_DIR.is_dir():
         for jf in sorted(SB_FRAG_DIR.glob("*inbounds.json")):
@@ -3448,6 +3967,9 @@ def collect_dashboard(pub: str = "") -> dict:
                     "up_mbps": ib.get("down_mbps"),
                     "down_mbps": ib.get("up_mbps"),
                     "users": users,
+                    # 节点管理：元数据（启用/上限/备注/到期）与单节点累计流量（无数据为 null，前端显示 '-'）
+                    "meta": _node_meta_for(jf.name, _node_meta),
+                    "traffic": _traf.get(ib.get("tag", "")),
                 })
 
     _mode = get_panel_mode()
@@ -3484,6 +4006,10 @@ def collect_dashboard(pub: str = "") -> dict:
         },
         "cert": inspect_cert_info(),
         "inbounds": inbounds,
+        # 仪表盘新增：节点总览、系统资源、今日流量速览（只加新键，不动原有键）
+        "nodes": _node_summary(inbounds),
+        "system": _sys_resources(),
+        "traffic_today": _traffic_today(),
         # F1：订阅链接（登录后可见，相对路径；前端按当前访问地址 location.origin+BASE_PATH 拼绝对地址）
         "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr},
         # F6：中继列表（凭据不下发给前端）
@@ -3709,7 +4235,17 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 .fld-t{font-size:12px;color:var(--sub);}
 .stat{background:#0f172a;border:1px solid var(--border);border-radius:9px;padding:13px;}
 .stat .k{font-size:12px;color:var(--sub);margin-bottom:5px;}
-.stat .v{font-size:14px;font-weight:600;}
+.stat .v{font-size:16px;font-weight:600;}
+/* 仪表盘分区小标题（服务状态 / 节点总览 / 服务器 / 证书与流量） */
+.sec-h{font-size:13px;font-weight:700;color:var(--pri);margin:18px 0 0;letter-spacing:.06em;}
+/* 节点总览卡片横跨整行 */
+.stat-wide{grid-column:1/-1;}
+/* 状态圆点（sing-box 运行中绿色 / 未运行红色） */
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:7px;vertical-align:1px;}
+.dot-ok{background:var(--ok);box-shadow:0 0 7px var(--ok);}
+.dot-err{background:var(--err);box-shadow:0 0 7px var(--err);}
+/* 流量周期选择按钮的选中态 */
+.range-btn.active{background:var(--pri);color:#0b1120;}
 .tag{display:inline-block;padding:2px 9px;border-radius:99px;font-size:12px;font-weight:600;}
 .tag-ok{background:rgba(34,197,94,.16);color:var(--ok);}
 .tag-warn{background:rgba(245,158,11,.16);color:var(--warn);}
@@ -3794,13 +4330,30 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <button class="b-sec" data-act="logout">退出登录</button>
       </div>
     </div>
+    <div class="sec-h">服务状态</div>
     <div class="grid">
       <div class="stat"><div class="k">sing-box 状态</div><div class="v" id="vState">-</div></div>
       <div class="stat"><div class="k">核心版本</div><div class="v" id="vVer">-</div></div>
       <div class="stat"><div class="k">面板版本</div><div class="v" id="vPanelVer">-</div></div>
-      <div class="stat"><div class="k">拥塞控制 & 缓冲</div><div class="v" id="vBbr">-</div></div>
-      <div class="stat"><div class="k">VPS 公网 IP / 负载</div><div class="v" id="vIp">-</div></div>
       <div class="stat"><div class="k">面板访问模式</div><div class="v" id="vMode">-</div></div>
+    </div>
+    <div class="sec-h">节点总览</div>
+    <div class="grid">
+      <div class="stat stat-wide"><div class="k">已部署节点 · <span id="vNodeCount">-</span></div><div class="v" id="vNodes" style="font-size:13px;font-weight:400;line-height:1.8;">-</div></div>
+    </div>
+    <div class="sec-h">服务器</div>
+    <div class="grid">
+      <div class="stat"><div class="k">公网 IP</div><div class="v" id="vIp">-</div></div>
+      <div class="stat"><div class="k">CPU / 负载</div><div class="v" id="vCpu">-</div></div>
+      <div class="stat"><div class="k">内存</div><div class="v" id="vMem">-</div></div>
+      <div class="stat"><div class="k">磁盘</div><div class="v" id="vDisk">-</div></div>
+      <div class="stat"><div class="k">运行时间</div><div class="v" id="vUptime">-</div></div>
+      <div class="stat"><div class="k">拥塞控制 & 缓冲</div><div class="v" id="vBbr">-</div></div>
+    </div>
+    <div class="sec-h">证书与流量</div>
+    <div class="grid">
+      <div class="stat"><div class="k">面板证书到期</div><div class="v" id="vCert">-</div></div>
+      <div class="stat"><div class="k">今日流量（上行 / 下行）</div><div class="v" id="vTraffic">-</div></div>
     </div>
     <div id="ipWarn" class="hidden" style="margin-top:12px;background:rgba(239,68,68,.14);border:1px solid var(--err);color:#fca5a5;border-radius:8px;padding:10px 14px;font-size:13px;">公网 IP 获取失败，导出链接里还是 YOUR_SERVER_IP，导入后需手动改主机名；请检查 VPS 出网/DNS 后刷新页面。</div>
   </div>
@@ -3820,9 +4373,19 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
     <div class="flex">
       <div>
         <strong style="font-size:15px;">流量监控（实时速率 · 连接数 · 累计）</strong>
-        <div style="font-size:12px;color:var(--sub);margin-top:3px;">今日/当月/总计为面板累计（持久保存，重启不丢失）；速率每 5 秒刷新一次</div>
+        <div style="font-size:12px;color:var(--sub);margin-top:3px;">今日/当月/总计为面板累计（持久保存，重启不丢失）；速率每 5 秒刷新一次；下方可按周期查看累计（按日记账，保留 365 天）</div>
       </div>
       <div style="font-size:12px;color:var(--sub);" id="trafficNote">clash_api 未连接</div>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:14px;">
+      <span style="font-size:13px;color:var(--sub);">统计周期：</span>
+      <button class="b-sec range-btn active" data-act="traffic-range" data-range="day">今日</button>
+      <button class="b-sec range-btn" data-act="traffic-range" data-range="week">本周</button>
+      <button class="b-sec range-btn" data-act="traffic-range" data-range="month">本月</button>
+      <button class="b-sec range-btn" data-act="traffic-range" data-range="total">总计</button>
+      <button class="b-sec range-btn" data-act="traffic-range" data-range="custom">自定义起始日</button>
+      <input type="date" id="rangeFrom" class="hidden" style="width:auto;max-width:180px;">
+      <button class="b-del" data-act="traffic-clear" style="margin-left:auto;">清空记录</button>
     </div>
     <div class="grid">
       <div class="stat"><div class="k">实时上行</div><div class="v" id="tUp">-</div></div>
@@ -3831,6 +4394,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div class="stat"><div class="k">今日流量（上行 / 下行）</div><div class="v" id="tDay">-</div></div>
       <div class="stat"><div class="k">当月流量（上行 / 下行）</div><div class="v" id="tMonth">-</div></div>
       <div class="stat"><div class="k">总计（上行 / 下行）</div><div class="v" id="tTotal">-</div></div>
+      <div class="stat"><div class="k" id="tRangeK">周期累计（今日）</div><div class="v" id="tRange">-</div></div>
     </div>
     <div id="tByInbound" style="margin-top:10px;font-size:13px;color:var(--sub);"></div>
   </div>
@@ -3905,13 +4469,17 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <strong style="font-size:15px;" id="editTitle">编辑节点</strong>
       <button class="b-sec" data-act="close-edit">取消</button>
     </div>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">只改提交的字段；改 Reality 的 SNI 只改 server_name 与握手目标，不动私钥；改端口会检查冲突与系统进程占用</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">只改提交的字段；改 Reality 的 SNI 只改 server_name 与握手目标，不动私钥；改端口会检查冲突与系统进程占用；只改备注/上限/到期日不重启</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">端口（留空不改）</span><input id="ePort" placeholder="端口（留空不改）" style="width:130px;"></label>
       <label class="fld"><span class="fld-t">SNI（留空不改）</span><input id="eSni" placeholder="SNI（留空不改）" style="width:220px;"></label>
       <label class="fld"><span class="fld-t">下行 Mbps（HY2，留空不改）</span><input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;"></label>
       <label class="fld"><span class="fld-t">上行 Mbps（HY2，留空不改）</span><input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;"></label>
       <label class="fld"><span class="fld-t">新密码（留空不改；VLESS 为全部用户换 UUID）</span><input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;"></label>
+      <label class="fld"><span class="fld-t">备注（显示在列表里）</span><input id="eNote" placeholder="备注，如 给朋友的" style="width:200px;"></label>
+      <label class="fld"><span class="fld-t">流量上限（0=不限；只改上限不重启）</span><input id="eQuota" placeholder="流量上限数字" style="width:120px;"></label>
+      <label class="fld"><span class="fld-t">单位</span><select id="eQuotaUnit" style="background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"><option value="1048576">MB</option><option value="1073741824" selected>GB</option></select></label>
+      <label class="fld"><span class="fld-t">到期日（留空=不过期；到点自动停用）</span><input id="eExpires" type="date" style="width:170px;"></label>
       <button class="b-pri" data-act="submit-edit">保存修改</button>
     </div>
   </div>
@@ -4303,11 +4871,26 @@ async function refresh(){
     document.getElementById('mainBox').classList.remove('hidden');
     const s=d.status;
     document.getElementById('dirInfo').textContent='配置分片目录: '+s.frag_dir+' | 终端快捷调出命令: lgw';
-    document.getElementById('vState').innerHTML=s.active?'<span class="tag tag-ok">运行中 (Active)</span>':'<span class="tag tag-err">未运行</span>';
+    document.getElementById('vState').innerHTML=s.active?'<span class="dot dot-ok"></span><span class="tag tag-ok">运行中 (Active)</span>':'<span class="dot dot-err"></span><span class="tag tag-err">未运行</span>';
     document.getElementById('vVer').textContent=s.version;
     document.getElementById('vPanelVer').textContent=s.panel_version||'-';
     document.getElementById('vBbr').textContent=s.bbr;
-    document.getElementById('vIp').textContent=s.public_ip+' ('+s.load+')';
+    document.getElementById('vIp').textContent=s.public_ip;
+    // 仪表盘新增：节点总览、系统资源、证书到期、今日流量速览（字段缺失时显示 '-'，不抛错）
+    const _nodes=d.nodes||{};
+    const _nps=_nodes.protocols||[];
+    document.getElementById('vNodeCount').textContent='共 '+(_nodes.total??0)+' 个 · '+(_nodes.users??0)+' 个用户';
+    document.getElementById('vNodes').innerHTML=_nps.length?_nps.map(p=>'<span class="tag tag-proto" style="margin-right:6px;">'+esc(p.label)+'</span> ×'+p.count+' <span style="color:var(--sub);">端口 '+p.ports.join('、')+'</span>').join('<br>'):'暂无节点';
+    const _sys=d.system||{};
+    document.getElementById('vCpu').textContent=_sys.cpu||'-';
+    document.getElementById('vMem').textContent=_sys.memory||'-';
+    document.getElementById('vDisk').textContent=_sys.disk||'-';
+    document.getElementById('vUptime').textContent=_sys.uptime||'-';
+    const _cert=d.cert||{};
+    const _dl=_cert.days_left;
+    document.getElementById('vCert').textContent=(_dl===null||_dl===undefined)?'-':(_dl<0?'已过期 '+(-_dl)+' 天':(_dl===0?'今天到期':_dl+' 天后到期'))+(_cert.is_self_signed?'（自签）':'');
+    const _tt=d.traffic_today||{};
+    document.getElementById('vTraffic').textContent=_tt.available?(fmtBytes(_tt.up||0)+' / '+fmtBytes(_tt.down||0)):'-';
     // 公网 IP 拿不到时状态栏红色横幅（#41）
     window._pubIpFailed=(s.public_ip==='YOUR_SERVER_IP');
     document.getElementById('ipWarn').classList.toggle('hidden',!window._pubIpFailed);
@@ -4395,7 +4978,15 @@ async function refresh(){
       //（SS2022 自带 2022-blake3 加密），避免误解为完全没加密。
       const tlsTxt=ib.security==='reality'?'Reality':ib.security==='tls'?'启用':'无';
       const tlsNote=ib.security==='none'&&ib.type==='shadowsocks'?'（SS2022 自带 2022-blake3 加密，非明文）':'';
-      const rows=ib.users.length?ib.users.map(u=>`
+      // 节点管理：启用/停用、流量上限、备注、到期、单节点流量（meta 缺失时按默认处理）
+      const meta=ib.meta||{};
+      const enabled=meta.enabled!==false;
+      const autoDis=meta.auto_disabled||'';
+      const statusTag=enabled?'<span class="tag tag-ok">启用中</span>':(autoDis==='quota'?'<span class="tag tag-err">流量已用完</span>':(autoDis==='expired'?'<span class="tag tag-err">已到期</span>':'<span class="tag tag-warn">已停用</span>'));
+      const traf=ib.traffic||null;
+      const trafTxt=traf?('上行 '+fmtBytes(traf.up)+' / 下行 '+fmtBytes(traf.down)):'-';
+      const usedBytes=(traf?traf.up:0)+(traf?traf.down:0);
+      const quotaTxt=(meta.quota_bytes>0)?(fmtBytes(meta.quota_bytes)+'（已用 '+fmtBytes(usedBytes)+'）'):'不限';      const rows=ib.users.length?ib.users.map(u=>`
         <tr>
           <td><strong>${esc(u.name)}</strong></td>
           <td><code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code>
@@ -4407,18 +4998,24 @@ async function refresh(){
         </tr>`).join(''):'<tr><td colspan="3" style="color:var(--sub);">暂无用户——点右上方「＋ 加用户」新增，或从用户管理页同步添加。</td></tr>';
       const el=document.createElement('div');
       el.className='card';
+      if(!enabled)el.style.opacity='0.55';
       el.innerHTML=`
         <div class="flex node-head">
           <div>
             <span class="tag tag-proto">${esc(ib.type)}</span>
             <strong style="margin-left:8px;font-size:16px;">${esc(ib.tag)}</strong>
+            ${statusTag}
             <span style="color:var(--sub);font-size:12px;margin-left:10px;">云安全组需放行: <strong>${fwProto} ${ib.port}</strong> | TLS: ${tlsTxt}${tlsNote} ${ib.sni?'('+esc(ib.sni)+')':''}${speedTxt}</span>
           </div>
           <div class="node-btns" style="display:flex;gap:8px;">
             <button class="b-sec" data-act="focus-add-user" data-tag="${esc(ib.tag)}">＋ 加用户</button>
-            <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}">编辑节点</button>
+            <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}" data-note="${esc(meta.note||'')}" data-quota="${esc(meta.quota_bytes||'')}" data-expires="${esc(meta.expires||'')}">编辑节点</button>
+            ${enabled?`<button class="b-sec" data-act="toggle-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-enabled="false">停用</button>`:`<button class="b-ok" data-act="toggle-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-enabled="true">启用</button>`}
             <button class="b-sec" style="color:var(--err);" data-act="del-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}">删除此协议节点</button>
           </div>
+        </div>
+        <div style="font-size:12px;color:var(--sub);margin-top:8px;line-height:1.8;">
+          ${meta.note?('备注：'+esc(meta.note)+' · '):''}流量上限：${quotaTxt} · 到期：${meta.expires?esc(meta.expires):'不过期'} · 累计流量：<span data-traffic-for="${esc(ib.tag)}">${trafTxt}</span>
         </div>
         <div class="table-wrap"><table>
           <thead><tr><th>用户名称</th><th>UUID / 密码</th><th style="width:220px;">操作</th></tr></thead>
@@ -4479,9 +5076,36 @@ function fmtRate(n){
   if(n<1024*1024)return (n/1024).toFixed(1)+' KB/s';
   return (n/1024/1024).toFixed(2)+' MB/s';
 }
+// 流量统计周期（今日/本周/本月/总计/自定义起始日），默认今日；5 秒轮询每次都按当前周期取数
+window._trafficRange={range:'day',from:''};
+function setTrafficRange(range){
+  const fromEl=document.getElementById('rangeFrom');
+  if(range==='custom'){
+    fromEl.classList.remove('hidden');
+    if(!fromEl.value){
+      const _t=new Date();
+      fromEl.value=_t.getFullYear()+'-'+String(_t.getMonth()+1).padStart(2,'0')+'-'+String(_t.getDate()).padStart(2,'0');
+    }
+    window._trafficRange={range:'custom',from:fromEl.value};
+  }else{
+    fromEl.classList.add('hidden');
+    window._trafficRange={range:range,from:''};
+  }
+  document.querySelectorAll('.range-btn').forEach(b=>b.classList.toggle('active',b.dataset.range===range));
+  refreshTraffic();
+}
+async function clearTraffic(){
+  if(!confirm('确定清空流量累计记录吗？会清掉当日/当月/总计和按日账本（周期统计用的 365 天账本）以及分入站累计，全部归零；只清面板的累计记录，不影响实时速率和 sing-box 核心计数。清空后不可恢复。'))return;
+  const r=await req('/api/traffic/clear',{method:'POST'});
+  msg(r.message||r.error);
+  if(r.ok)refreshTraffic();
+}
 async function refreshTraffic(){
   try{
-    const d=await req('/api/traffic');
+    const _rg=window._trafficRange||{range:'day',from:''};
+    let _url='/api/traffic?range='+encodeURIComponent(_rg.range);
+    if(_rg.range==='custom'&&_rg.from)_url+='&from='+encodeURIComponent(_rg.from);
+    const d=await req(_url);
     if(!d.available){
       document.getElementById('trafficNote').textContent='clash_api 不可用：'+(d.error||'未连接');
       document.getElementById('tUp').textContent='-';
@@ -4490,6 +5114,7 @@ async function refreshTraffic(){
       document.getElementById('tDay').textContent='-';
       document.getElementById('tMonth').textContent='-';
       document.getElementById('tTotal').textContent='-';
+      document.getElementById('tRange').textContent='-';
       document.getElementById('tByInbound').textContent='';
       return;
     }
@@ -4500,8 +5125,18 @@ async function refreshTraffic(){
     document.getElementById('tDay').textContent=fmtBytes(d.day_up)+' / '+fmtBytes(d.day_down);
     document.getElementById('tMonth').textContent=fmtBytes(d.month_up)+' / '+fmtBytes(d.month_down);
     document.getElementById('tTotal').textContent=fmtBytes(d.total_up)+' / '+fmtBytes(d.total_down);
+    // 周期累计（按所选周期刷新；实时速率、连接数、分入站累计不受周期影响）
+    const _r=d.range||{range:'day',from:null,to:null,up:d.day_up,down:d.day_down};
+    const _rk={day:'周期累计（今日）',week:'周期累计（本周）',month:'周期累计（本月）',total:'周期累计（总计）',custom:'周期累计（自 '+(_r.from||'')+' 起）'}[_r.range]||'周期累计';
+    document.getElementById('tRangeK').textContent=_rk;
+    document.getElementById('tRange').textContent=fmtBytes(_r.up)+' / '+fmtBytes(_r.down);
     const rows=Object.entries(d.by_inbound||{}).map(([k,v])=>esc(k)+'：上行 '+fmtBytes(v.up)+' / 下行 '+fmtBytes(v.down)).join('<br>');
     document.getElementById('tByInbound').innerHTML=rows?('按入站累计：<br>'+rows):'暂无分入站累计（有连接产生流量后显示）';
+    // 节点列表每行的累计流量也随 5 秒轮询刷新（无数据时不动）
+    document.querySelectorAll('[data-traffic-for]').forEach(el=>{
+      const _v=(d.by_inbound||{})[el.dataset.trafficFor];
+      if(_v)el.textContent='上行 '+fmtBytes(_v.up)+' / 下行 '+fmtBytes(_v.down);
+    });
   }catch(e){}
 }
 function maskSubUrl(url){
@@ -4593,14 +5228,25 @@ async function toggleRelay(tag,enabled){
   if(r.ok)refresh();
 }
 let _editFile='';
-function openEdit(file,tag,type,port,sni,up,down){
+let _editOrig={note:'',quota_bytes:0,expires:''};
+function openEdit(file,tag,type,port,sni,up,down,note,quota,expires){
   _editFile=file;
+  _editOrig={note:note||'',quota_bytes:Number(quota)||0,expires:expires||''};
   document.getElementById('editTitle').textContent='编辑节点 ['+tag+'] ('+type+')';
   document.getElementById('ePort').value=port&&port!=='-'?port:'';
   document.getElementById('eSni').value=sni||'';
   document.getElementById('eDown').value=down||'';
   document.getElementById('eUp').value=up||'';
   document.getElementById('ePwd').value='';
+  document.getElementById('eNote').value=note||'';
+  // 流量上限回填：≥1GB 用 GB，否则 ≥1MB 用 MB，否则留空（不限）
+  const qb=Number(quota)||0;
+  let qv='',qu='1073741824';
+  if(qb>=1073741824){const v=qb/1073741824;qv=Number.isInteger(v)?String(v):v.toFixed(2);qu='1073741824';}
+  else if(qb>=1048576){const v=qb/1048576;qv=Number.isInteger(v)?String(v):v.toFixed(2);qu='1048576';}
+  document.getElementById('eQuota').value=qv;
+  document.getElementById('eQuotaUnit').value=qu;
+  document.getElementById('eExpires').value=expires||'';
   // 第四批⑤：HY2 带宽字段连 label 一起藏（只藏 input 会残留两行空标签）
   document.getElementById('eDown').closest('.fld').style.display=type==='hysteria2'?'':'none';
   document.getElementById('eUp').closest('.fld').style.display=type==='hysteria2'?'':'none';
@@ -4622,6 +5268,19 @@ async function submitEdit(){
   if(down)fields.down_mbps=down;
   if(up)fields.up_mbps=up;
   if(pwd)fields.password=pwd;
+  // 元数据字段（备注/上限/到期）：与打开时的原值比对，变了才提交（含清空为不限/不过期）
+  const note=document.getElementById('eNote').value;
+  const quotaVal=document.getElementById('eQuota').value.trim();
+  const quotaUnit=document.getElementById('eQuotaUnit').value;
+  const expires=document.getElementById('eExpires').value;
+  if(note!==_editOrig.note)fields.note=note;
+  if(quotaVal!==''){
+    const qn=parseFloat(quotaVal);
+    if(isNaN(qn)||qn<0)return msg('流量上限须为 ≥0 的数字（0=不限）');
+    const qb=Math.round(qn*Number(quotaUnit));
+    if(qb!==_editOrig.quota_bytes)fields.quota_bytes=qb;
+  }
+  if(expires!==_editOrig.expires)fields.expires=expires;
   if(!Object.keys(fields).length)return msg('没有要改的字段');
   // 第六批⑧：改节点是高风险操作，加确认框（影响对象、断连影响、回退方法）
   const _chg=[];
@@ -4630,10 +5289,22 @@ async function submitEdit(){
   if(down)_chg.push('下行带宽改为 '+down);
   if(up)_chg.push('上行带宽改为 '+up);
   if(pwd)_chg.push('密码改为新值（旧密码立即失效）');
-  if(!confirm('确定保存对节点 ['+_editFile+'] 的修改吗？改动：'+_chg.join('、')+'。影响：保存后 sing-box 会重启，节点短暂中断、客户端需重连；改端口后旧端口立即失效，订阅链接里的端口也会变。恢复：改错了重新打开编辑框改回来即可；改密码后需在订阅页复制新链接重新发给客户端。'))return;
+  if('note' in fields)_chg.push('备注改为“'+fields.note+'”');
+  if('quota_bytes' in fields)_chg.push('流量上限改为 '+(fields.quota_bytes===0?'不限':fmtBytes(fields.quota_bytes)));
+  if('expires' in fields)_chg.push('到期日改为 '+(fields.expires||'不过期'));
+  const _hasCfg=port||sni||down||up||pwd;
+  const _impact=_hasCfg?'影响：保存后 sing-box 会重启，节点短暂中断、客户端需重连；改端口后旧端口立即失效，订阅链接里的端口也会变。':'影响：只改备注/上限/到期日，不重启 sing-box，保存后立即生效。';
+  if(!confirm('确定保存对节点 ['+_editFile+'] 的修改吗？改动：'+_chg.join('、')+'。'+_impact+'恢复：改错了重新打开编辑框改回来即可；改密码后需在订阅页复制新链接重新发给客户端。'))return;
   const r=await req('/api/node/edit',{method:'POST',body:JSON.stringify({file:_editFile,fields})});
   msg(r.message||r.error);
   if(r.ok){closeEdit();refresh();}
+}
+async function toggleNode(file,tag,enabled){
+  const on=enabled==='true';
+  if(!confirm(on?('确定启用节点 ['+tag+'] 吗？启用后该节点重新进入合并配置，客户端可连接。影响：sing-box 会重启，节点短暂中断。'):('确定停用节点 ['+tag+'] 吗？停用后该节点不进合并配置，客户端连不上；分片和用户保留，重新启用即恢复。影响：sing-box 会重启，节点短暂中断。')))return;
+  const r=await req('/api/node/toggle',{method:'POST',body:JSON.stringify({file,enabled:on})});
+  msg(r.message||r.error);
+  if(r.ok)refresh();
 }
 async function restartSvc(){
   // 第六批⑧：重启服务是高风险操作，加确认框（影响对象、断连影响、回退方法）
@@ -4819,7 +5490,10 @@ document.addEventListener('click', async e=>{
   else if(act==='add-relay')addRelay();
   else if(act==='del-relay')delRelay(el.dataset.tag);
   else if(act==='toggle-relay')toggleRelay(el.dataset.tag,el.dataset.enabled==='true');
-  else if(act==='open-edit')openEdit(el.dataset.file,el.dataset.tag,el.dataset.type,el.dataset.port,el.dataset.sni,el.dataset.up,el.dataset.down);
+  else if(act==='open-edit')openEdit(el.dataset.file,el.dataset.tag,el.dataset.type,el.dataset.port,el.dataset.sni,el.dataset.up,el.dataset.down,el.dataset.note,el.dataset.quota,el.dataset.expires);
+  else if(act==='toggle-node')toggleNode(el.dataset.file,el.dataset.tag,el.dataset.enabled);
+  else if(act==='traffic-range')setTrafficRange(el.dataset.range);
+  else if(act==='traffic-clear')clearTraffic();
   else if(act==='submit-edit')submitEdit();
   else if(act==='close-edit')closeEdit();
   else if(act==='copy-uri')cp(el.dataset.uri,'节点链接已复制，可直接导入客户端！');
@@ -4845,6 +5519,7 @@ document.addEventListener('change', e=>{
 });
 document.getElementById('pIn').addEventListener('keydown',e=>{if(e.key==='Enter')login();});
 document.getElementById('gScope').addEventListener('change',updateScopeHint);
+document.getElementById('rangeFrom').addEventListener('change',()=>{window._trafficRange={range:'custom',from:document.getElementById('rangeFrom').value};refreshTraffic();});
 document.getElementById('loginBtn').textContent = location.protocol==='https:' ? '安全登录 (HTTPS)' : '安全登录 (HTTP 明文)';
 refresh();
 </script>
@@ -4975,10 +5650,13 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(body)
             return
-        if self.path == "/api/traffic":
+        if self.path == "/api/traffic" or self.path.startswith("/api/traffic?"):
             if not self.authed():
                 return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
-            return self.reply_json(200, traffic_snapshot())
+            qs = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+            _range = (qs.get("range") or [""])[0] or None
+            _from = (qs.get("from") or [""])[0] or None
+            return self.reply_json(200, traffic_snapshot(_range, _from))
         if self.path.startswith("/api/sub/qr"):
             if not self.authed():
                 return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
@@ -5051,6 +5729,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if not self.authed():
             return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
+
+        if self.path == "/api/traffic/clear":
+            # _traffic_clear 内部自己加 _TRAFFIC_LOCK，这里不再包一层（Lock 不可重入）
+            _traffic_clear()
+            audit_log("traffic-clear", "清空流量累计记录（当日/当月/总计/按日账本/分入站）", ip)
+            return self.reply_json(200, {"ok": True, "message": "流量累计记录已清空（当日/当月/总计和按日账本均已归零；实时速率与 sing-box 核心计数不受影响）"})
 
         if self.path == "/api/service/restart":
             with _CONFIG_LOCK:
@@ -5149,6 +5833,20 @@ class Handler(BaseHTTPRequestHandler):
             with _CONFIG_LOCK:
                 ok, msg = edit_inbound_node(b)
             audit_log("node-edit", f"file={b.get('file')} ok={ok}: {msg}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/node/toggle":
+            b = self.body_json()
+            with _CONFIG_LOCK:
+                ok, msg = toggle_inbound_node(b)
+            audit_log("node-toggle", f"file={b.get('file')} enabled={b.get('enabled')} ok={ok}: {msg}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/node/meta":
+            b = self.body_json()
+            with _CONFIG_LOCK:
+                ok, msg = set_inbound_meta(b)
+            audit_log("node-meta", f"file={b.get('file')} ok={ok}: {msg}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
         if self.path == "/api/sub/rotate":
