@@ -4223,7 +4223,7 @@ async function issueCert(){
       if(!s.ok){st.textContent=s.error||'查询任务失败';btn.disabled=false;return;}
       st.textContent='['+s.step+'] '+s.message;
       if(s.status==='done'){msg(s.message);if(s.detail)msg(s.detail);st.textContent='✅ '+s.message;btn.disabled=false;refresh();return;}
-      if(s.status==='failed'){msg(s.message);st.textContent='❌ '+s.message+(s.detail?'\n'+s.detail:'');btn.disabled=false;return;}
+      if(s.status==='failed'){msg(s.message);st.textContent='❌ '+s.message+(s.detail?'\\n'+s.detail:'');btn.disabled=false;return;}
     }
     st.textContent='签发超过 6 分钟仍未完成，请刷新页面查看证书是否已更换';
   }catch(e){
