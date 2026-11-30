@@ -4743,7 +4743,9 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 .node-head .node-btns{flex:none;flex-wrap:nowrap;}
 /* 第六批⑨：≤820px 时只恢复 .node-head 换行不够，.node-btns 自身仍 nowrap，
    320–375px 视口下三个按钮（约 298px）会溢出；媒体查询里也让按钮组换行 */
-@media (max-width:820px){.node-head{flex-wrap:wrap;}.node-head .node-btns{flex-wrap:wrap;}}
+/* 3 个小毛病 #2：上面这步还不够——.node-btns 是 flex:none（不许收缩），4 个按钮约 360px
+   仍把卡片撑到 622px。窄屏让按钮组独占一行（flex:1 1 100%）并允许内部换行，卡片不再超宽 */
+@media (max-width:820px){.node-head{flex-wrap:wrap;}.node-head .node-btns{flex-wrap:wrap;flex:1 1 100%;min-width:0;}}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin-top:14px;align-items:stretch;}
 .guide-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(310px,1fr));gap:12px;margin-top:14px;align-items:stretch;}
 .guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;display:flex;flex-direction:column;}
@@ -4862,7 +4864,10 @@ button:active{transform:translateY(0);}
 .subtabs{display:flex;gap:8px;margin-bottom:14px;flex-wrap:wrap;}
 .subtab{background:#1e293b;color:var(--text);padding:8px 16px;}
 .subtab.active{background:var(--pri);color:#0b1120;}
-@media (max-width:820px){.layout{flex-direction:column;}.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;}.side-title{width:100%;}.nav{width:auto;flex:1 1 auto;justify-content:center;}}
+@media (max-width:820px){.layout{flex-direction:column;align-items:stretch;}.side{position:static;flex:none;width:100%;flex-direction:row;flex-wrap:wrap;}.side-title{width:100%;}.nav{width:auto;flex:1 1 auto;justify-content:center;}}
+/* 3 个小毛病 #2（续）：.layout 是 align-items:flex-start，纵向排列时 .content 不拉伸、按
+   内容最大宽（用户表 min-width:560px + 卡片内边距 ≈ 600px）撑开，把布局视口撑到 622px。
+   窄屏改成 stretch，.content 贴满容器宽，表格在 .table-wrap 内横向滚动，不再撑出窗口 */
 </style>
 </head>
 <body>
@@ -5852,9 +5857,6 @@ function drawTrafficChart(){
   const cv=document.getElementById('trafficChart');
   const em=document.getElementById('chartEmpty');
   if(!cv)return;
-  // 流量页隐藏时 canvas 宽为 0，等切到流量页后由 5 秒轮询重画
-  const w=cv.clientWidth;
-  if(!w)return;
   const days=window._trafficDays||{};
   const rg=window._trafficRange||{range:'day',from:''};
   // 窗口：默认/今日/本月→30 天，本周→14 天，总计→90 天，自定义→from 起
@@ -5873,18 +5875,23 @@ function drawTrafficChart(){
   const keys=Object.keys(all).filter(k=>k>=from&&k<=today).sort();
   const lbl=document.getElementById('chartRangeLbl');
   if(lbl)lbl.textContent=rg.range==='custom'?('自 '+from+' 起'):('近 '+keys.length+' 天');
+  const ups=keys.map(k=>all[k].up||0), downs=keys.map(k=>all[k].down||0);
+  const maxV=Math.max(1,...ups,...downs);
+  const hasData=ups.some(v=>v>0)||downs.some(v=>v>0);
+  if(em)em.classList.toggle('hidden',hasData);
+  // 3 个小毛病 #3（附带）：先按有无数据定显隐、再量宽——原来先量宽（display:none 时宽为 0
+  // 直接 return），空态一旦出现、有流量后也画不回来；现在有数据先 display:block 再量宽
+  if(!hasData){cv.style.display='none';return;}
+  cv.style.display='block';
+  // 流量页隐藏时 canvas 宽为 0，等切到流量页后由 5 秒轮询重画
+  const w=cv.clientWidth;
+  if(!w)return;
   const dpr=window.devicePixelRatio||1;
   const H=180;
   cv.width=w*dpr;cv.height=H*dpr;
   const ctx=cv.getContext('2d');
   ctx.scale(dpr,dpr);
   ctx.clearRect(0,0,w,H);
-  const ups=keys.map(k=>all[k].up||0), downs=keys.map(k=>all[k].down||0);
-  const maxV=Math.max(1,...ups,...downs);
-  const hasData=ups.some(v=>v>0)||downs.some(v=>v>0);
-  if(em)em.classList.toggle('hidden',hasData);
-  if(!hasData){cv.style.display='none';return;}
-  cv.style.display='block';
   const L=8,R=8,T=10,B=18, iw=w-L-R, ih=H-T-B;
   const X=i=>keys.length>1?L+iw*i/(keys.length-1):L+iw/2;
   const Y=v=>T+ih*(1-v/maxV);
@@ -5892,9 +5899,15 @@ function drawTrafficChart(){
   ctx.fillStyle='#c3cede';ctx.font='10px sans-serif';ctx.textAlign='left';
   [0.5,1].forEach(f=>{const y=T+ih*(1-f);ctx.beginPath();ctx.moveTo(L,y);ctx.lineTo(w-R,y);ctx.stroke();});
   ctx.fillText(fmtBytes(maxV),L+2,T+9);
-  ctx.textAlign='center';
+  // 3 个小毛病 #3：横轴首/末标签居中画在 x=8 / x=w-8，半个字宽（约 13px）超出画布被裁，
+  // “12-01”显示成“12-0”。首标签左对齐、末标签右对齐、中间居中，文字全在画布内
   const xi=[0,Math.floor((keys.length-1)/2),keys.length-1].filter((v,i,a)=>a.indexOf(v)===i);
-  xi.forEach(i=>{ctx.fillText(keys[i].slice(5),X(i),H-5);});
+  xi.forEach(i=>{
+    let x=X(i), al='center';
+    if(keys.length>1&&i===0){al='left';x=L;}
+    else if(keys.length>1&&i===keys.length-1){al='right';x=w-R;}
+    ctx.textAlign=al;ctx.fillText(keys[i].slice(5),x,H-5);
+  });
   const line=(vals,color)=>{ctx.beginPath();vals.forEach((v,i)=>{const x=X(i),y=Y(v);i?ctx.lineTo(x,y):ctx.moveTo(x,y);});ctx.strokeStyle=color;ctx.lineWidth=2;ctx.stroke();ctx.lineTo(X(vals.length-1),T+ih);ctx.lineTo(X(0),T+ih);ctx.closePath();ctx.fillStyle=color+'22';ctx.fill();};
   line(downs,'#22c55e');
   line(ups,'#38bdf8');
@@ -6125,22 +6138,37 @@ function showSub(sub){
     if(d.id.slice(4).split('-')[0]===grp)d.classList.toggle('hidden',d.id!=='sub-'+sub);
   });
 }
+// 设置页数值预取+缓存（3 个小毛病 #1）：原来打开设置页才调接口、先渲染空页再填值，
+// 生产上接口往返约 1 秒。改成首页加载时就预取一次填好并缓存；打开设置页直接用缓存
+// 秒填、再后台刷新一次，数值一打开就出来、不闪空。
+let _settingsCache=null;
+function fillSettings(d){
+  document.getElementById('setPortCur').textContent=d.port;
+  document.getElementById('setPortIn').placeholder='新端口，如 '+d.port;
+  document.getElementById('setBbrCur').textContent=(d.bbr_enabled?'BBR（已开启）':(d.bbr_current||'-')+'（未开启）');
+  document.getElementById('setModeCur').textContent=d.use_https?'HTTPS 加密':'HTTP 明文（仅本机）';
+  document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
+  document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
+  // P1-6：订阅 token 有效期（带轮换开关与有效期天数）
+  document.getElementById('setSubTokInfo').innerHTML=subTokenStatus(d.sub_token_created,d.sub_token_days_left,d.sub_token_rotate_enabled,d.sub_token_ttl_days);
+  document.getElementById('setUserCur').textContent=d.username||'admin';
+  // 第四批⑦：自定义访问路径回显（未配置显示跟随当前访问地址）
+  document.getElementById('setBasePathCur').textContent=d.base_path||'（未配置，跟随当前访问地址）';
+  document.getElementById('setBasePathIn').value=d.base_path||'';
+}
 async function loadSettings(){
+  // 有缓存先秒填，再后台刷新；无缓存才等一次接口
+  if(_settingsCache){fillSettings(_settingsCache);_refreshSettingsCache();return;}
   try{
     const d=await req('/api/settings/get',{method:'POST'});
     if(!d.ok)return;
-    document.getElementById('setPortCur').textContent=d.port;
-    document.getElementById('setPortIn').placeholder='新端口，如 '+d.port;
-    document.getElementById('setBbrCur').textContent=(d.bbr_enabled?'BBR（已开启）':(d.bbr_current||'-')+'（未开启）');
-    document.getElementById('setModeCur').textContent=d.use_https?'HTTPS 加密':'HTTP 明文（仅本机）';
-    document.getElementById('modeBtn2').textContent=d.use_https?'切换为 HTTP':'切换为 HTTPS';
-    document.getElementById('setSubTok').textContent=d.sub_token_prefix||'-';
-    // P1-6：订阅 token 有效期（带轮换开关与有效期天数）
-    document.getElementById('setSubTokInfo').innerHTML=subTokenStatus(d.sub_token_created,d.sub_token_days_left,d.sub_token_rotate_enabled,d.sub_token_ttl_days);
-    document.getElementById('setUserCur').textContent=d.username||'admin';
-    // 第四批⑦：自定义访问路径回显（未配置显示跟随当前访问地址）
-    document.getElementById('setBasePathCur').textContent=d.base_path||'（未配置，跟随当前访问地址）';
-    document.getElementById('setBasePathIn').value=d.base_path||'';
+    _settingsCache=d;fillSettings(d);
+  }catch(e){}
+}
+async function _refreshSettingsCache(){
+  try{
+    const d=await req('/api/settings/get',{method:'POST'});
+    if(d&&d.ok){_settingsCache=d;fillSettings(d);}
   }catch(e){}
 }
 async function setBasePath(){
@@ -6321,6 +6349,7 @@ document.getElementById('rangeFrom').addEventListener('change',()=>{window._traf
 window.addEventListener('resize',()=>{if(window._curPage==='traffic')drawTrafficChart();});
 document.getElementById('loginBtn').textContent = location.protocol==='https:' ? '安全登录 (HTTPS)' : '安全登录 (HTTP 明文)';
 refresh();
+loadSettings(); // 预取设置：首页加载即拉一次填好并缓存，打开设置页直接用缓存秒填
 </script>
 </body>
 </html>
