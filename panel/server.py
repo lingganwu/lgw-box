@@ -16,6 +16,7 @@ import base64
 import hashlib
 import hmac
 import http.cookies
+import ipaddress
 import json
 import os
 import platform
@@ -630,10 +631,64 @@ def change_admin_password(old_password: str, new_password: str, new_username: st
         os.chmod(AUTH_FILE, 0o600)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
+    # 同步 clash_api secret（CUE §1）：secret_key 轮换后，基础配置里的 clash_api secret
+    # 也要换成新值并重建/重启 sing-box，否则面板拿新密钥调旧配置会 401，流量断掉。
+    # 同步失败不影响改密码本身（基础配置会还原，流量不断），只在文案里说明。
+    try:
+        sync_note = _sync_clash_secret_after_password_change(auth["secret_key"][:16])
+    except Exception as exc:
+        sync_note = f"；流量同步异常（{exc}），流量统计可能暂时不可用，请手动点「重启服务」"
     warn = _password_weak(new_password)
     tail = f"（提醒：{warn}）" if warn else ""
     return True, ("密码已修改" + (f"，用户名已改为 {auth['username']}") +
-                  f"，旧密码与旧会话立即失效，请用新密码重新登录{tail}")
+                  f"，旧密码与旧会话立即失效，请用新密码重新登录{tail}{sync_note}")
+
+
+def _sync_clash_secret_after_password_change(new_secret: str) -> str:
+    """改密码后同步 clash_api secret：基础配置换新值 → 合并校验 → 重启 sing-box。
+    sing-box 未安装时只写基础配置（下次部署即用新值）；未运行时只合并、不重启
+    （config.json 已换新值，下次启动即生效）。任一步失败都把基础配置还原为旧值
+    （面板仍读旧值，流量不断），返回说明；成功返回同步说明，空串表示无需同步。"""
+    base_f = SB_FRAG_DIR / "00_base.json"
+    if not base_f.is_file():
+        return ""
+    try:
+        old_raw = base_f.read_bytes()
+        doc = json.loads(old_raw.decode("utf-8"))
+    except Exception:
+        return "；流量同步跳过（基础配置损坏），请手动点「重启服务」"
+    old_secret = ((doc.get("experimental") or {}).get("clash_api") or {}).get("secret")
+    if old_secret == new_secret:
+        return ""
+    try:
+        exp = doc.setdefault("experimental", {})
+        clash = exp.setdefault("clash_api", {})
+        clash["secret"] = new_secret
+        base_f.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    except Exception as exc:
+        return f"；流量同步失败（写基础配置失败：{exc}），请手动点「重启服务」"
+    sb = find_sb_bin()
+    if not (os.path.isfile(sb) or shutil.which(sb)):
+        return ""
+    ok, m = merge_and_validate()
+    if not ok:
+        try:
+            base_f.write_bytes(old_raw)
+        except Exception:
+            pass
+        return f"；流量同步失败（配置合并失败，已还原：{m}），请手动点「重启服务」"
+    if not is_singbox_active():
+        return "；流量统计已同步到配置（sing-box 当前未运行，下次启动即生效）"
+    ok_s, err_s = control_singbox("restart")
+    if not ok_s:
+        try:
+            base_f.write_bytes(old_raw)
+        except Exception:
+            pass
+        merge_and_validate()
+        control_singbox("restart")
+        return f"；流量同步失败（sing-box 重启失败，已还原：{err_s}），请手动点「重启服务」"
+    return "；流量统计已同步（sing-box 已重建重启）"
 
 
 def _panel_service_active() -> bool:
@@ -1790,11 +1845,40 @@ def _traffic_save():
         pass
 
 
-def _clash_api_secret() -> str:
+def _read_base_clash_secret() -> str:
+    """读 00_base.json 里 sing-box 实际在用的 clash_api secret（面板自适应服务器实际配置）。
+    基础配置由面板或 Shell 生成；文件/字段缺失或损坏时返回空串，调用方再回退。"""
     try:
-        return load_auth().get("secret_key", "")[:16]
+        base_f = SB_FRAG_DIR / "00_base.json"
+        if base_f.is_file():
+            doc = json.loads(base_f.read_text(encoding="utf-8"))
+            v = ((doc.get("experimental") or {}).get("clash_api") or {}).get("secret")
+            if isinstance(v, str) and v:
+                return v
+    except Exception:
+        pass
+    return ""
+
+
+def _clash_api_secret() -> str:
+    """面板调 clash_api 用的 Bearer：以 00_base.json 里的 secret 为准（与运行中的 sing-box 一致），
+    文件/字段没有时再回退到 secret_key 前 16 位。改密码轮换 secret_key 后若未重建 sing-box，
+    这里仍读基础配置里的旧值，流量不断；重建并同步后读到新值。"""
+    try:
+        return _read_base_clash_secret() or load_auth().get("secret_key", "")[:16]
     except Exception:
         return ""
+
+
+def _is_conn_refused(exc: BaseException) -> bool:
+    """URLError 等包装后的连接被拒判断：reason 是 ConnectionRefusedError 或 errno 111。"""
+    r = getattr(exc, "reason", exc)
+    if isinstance(r, ConnectionRefusedError):
+        return True
+    if getattr(r, "errno", None) == 111:
+        return True
+    s = str(r)
+    return "[Errno 111]" in s or "Connection refused" in s
 
 
 def _clash_get(path: str, timeout: int = 3):
@@ -1813,9 +1897,20 @@ def traffic_snapshot() -> dict:
             line = resp.readline().decode("utf-8", errors="ignore").strip()
         cur = json.loads(line)
         up, down = int(cur.get("up", 0)), int(cur.get("down", 0))
+    except urllib.error.HTTPError as exc:
+        # 401：面板密钥与 sing-box 配置里的 clash_api secret 不一致（常见于改密码后未重建），
+        # 不是 sing-box 未运行；其他 HTTP 码另算
+        if exc.code == 401:
+            return {"ok": False, "available": False, "reason": "auth",
+                    "error": "clash_api 鉴权失败（401）：面板密钥与 sing-box 配置里的 clash_api secret 不一致，请在仪表盘点「重启服务」重建 sing-box 配置后重试"}
+        return {"ok": False, "available": False, "reason": "http",
+                "error": f"clash_api 请求失败（HTTP {exc.code}），请检查 sing-box 状态后重试"}
     except Exception as exc:
-        return {"ok": False, "available": False,
-                "error": f"clash_api 不可用（sing-box 未启动或 9090 未监听）：{exc}"}
+        if _is_conn_refused(exc):
+            return {"ok": False, "available": False, "reason": "down",
+                    "error": "clash_api 连不上（127.0.0.1:9090 连接被拒）：sing-box 未运行或未监听 9090，请先部署或重启 sing-box"}
+        return {"ok": False, "available": False, "reason": "other",
+                "error": f"clash_api 不可用：{exc}"}
     conns = []
     core_up = core_down = 0
     try:
@@ -2594,7 +2689,42 @@ def build_uri(inbound: dict, user: dict, public_ip: str) -> str:
     return ""
 
 
-def collect_dashboard() -> dict:
+def _valid_pub_origin(pub: str) -> str:
+    """校验前端传来的 pub（页面 origin+BASE_PATH）：必须是 http/https、无 userinfo、
+    host 为域名或 IP、端口合法、路径仅限安全字符、无 query/fragment、总长有限。
+    非法返回 ''，调用方回退到原来的直连 URL。"""
+    if not pub or not isinstance(pub, str) or len(pub) > 256:
+        return ""
+    try:
+        u = urllib.parse.urlsplit(pub)
+    except Exception:
+        return ""
+    if u.scheme not in ("http", "https"):
+        return ""
+    if u.username or u.password:
+        return ""
+    host = u.hostname
+    if not host:
+        return ""
+    try:
+        ipaddress.ip_address(host)
+    except Exception:
+        if not re.fullmatch(r"[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9\-]*[A-Za-z0-9])?)*", host):
+            return ""
+    try:
+        port = u.port
+    except ValueError:
+        return ""
+    if port is not None and not (1 <= port <= 65535):
+        return ""
+    if u.query or u.fragment:
+        return ""
+    if u.path and not re.fullmatch(r"/[A-Za-z0-9._\-/]*", u.path):
+        return ""
+    return pub.rstrip("/") or pub
+
+
+def collect_dashboard(pub: str = "") -> dict:
     pub_ip = get_public_ip()
     active = is_singbox_active()
 
@@ -2660,14 +2790,18 @@ def collect_dashboard() -> dict:
     _sub_urls = sub_urls(_sub_tok)
     # P0 二维码（T20261129-033）：订阅二维码直接随 dashboard 下发，前端免单独请求。
     # 生产环境曾出现 /api/sub/qr 单独拉取失败导致三个码全挂；现算好 SVG 一并下发，
-    # 前端优先用下发的 SVG，/api/sub/qr 仍保留作兜底。公网 IP 拿不到时不预生成，
-    # 前端按实际访问域名现拉（与展示的链接保持一致）。
+    # 前端优先用下发的 SVG，/api/sub/qr 仍保留作兜底。
+    # 二维码地址（CUE §2）：优先用前端传来的 pub（当前访问地址 origin+BASE_PATH，
+    # 经域名访问就是域名 URL，证书可信）；pub 缺失/非法时回退到公网 IP+端口直连 URL；
+    # 公网 IP 也拿不到时不预生成，前端按实际访问域名现拉（与展示的链接保持一致）。
+    _qr_origin = _valid_pub_origin(pub)
+    if not _qr_origin and pub_ip and pub_ip != "YOUR_SERVER_IP":
+        _qr_origin = f"{'https' if _mode['use_https'] else 'http'}://{pub_ip}:{_mode['port']}"
     _sub_qr = {}
-    if pub_ip and pub_ip != "YOUR_SERVER_IP":
-        _origin = f"{'https' if _mode['use_https'] else 'http'}://{pub_ip}:{_mode['port']}"
+    if _qr_origin:
         for _k, _rel in _sub_urls.items():
             try:
-                _sub_qr[_k] = qr_svg(_origin + _rel)
+                _sub_qr[_k] = qr_svg(_qr_origin + _rel)
             except Exception:
                 pass
     _relays = _load_relays()
@@ -2684,7 +2818,7 @@ def collect_dashboard() -> dict:
         },
         "cert": inspect_cert_info(),
         "inbounds": inbounds,
-        # F1：订阅链接（登录后可见，相对路径；前端按公网 IP + 面板端口拼绝对地址）
+        # F1：订阅链接（登录后可见，相对路径；前端按当前访问地址 location.origin+BASE_PATH 拼绝对地址）
         "subscription": {"urls": _sub_urls, "token_prefix": _sub_tok[:8], "qr": _sub_qr},
         # F6：中继列表（凭据不下发给前端）
         "relays": [{k: v for k, v in rel.items() if k != "credential"}
@@ -2853,7 +2987,7 @@ HTML_PAGE = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>lgw-box · sing-box 网页管理面板</title>
 <style>
-:root{--bg:#0b1120;--panel:#162032;--border:#293548;--text:#f1f5f9;--sub:#94a3b8;--pri:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}
+:root{--bg:#0b1120;--panel:#162032;--border:#293548;--text:#f1f5f9;--sub:#c3cede;--pri:#38bdf8;--ok:#22c55e;--warn:#f59e0b;--err:#ef4444;}
 *{box-sizing:border-box;margin:0;padding:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;}
 body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-height:1.5;}
 .wrap{max-width:1160px;margin:0 auto;}
@@ -2864,6 +2998,9 @@ body{background:var(--bg);color:var(--text);padding:20px;min-height:100vh;line-h
 .guide-box{background:#0f172a;border:1px solid var(--border);border-radius:10px;padding:14px;}
 .guide-box h3{font-size:14px;margin-bottom:6px;color:var(--pri);}
 .guide-box p{font-size:12.5px;color:var(--sub);line-height:1.6;}
+/* CUE §5：固定可见字段名（替代纯 placeholder），填完仍能看到字段名 */
+.fld{display:flex;flex-direction:column;gap:3px;min-width:0;}
+.fld-t{font-size:12px;color:var(--sub);}
 .stat{background:#0f172a;border:1px solid var(--border);border-radius:9px;padding:13px;}
 .stat .k{font-size:12px;color:var(--sub);margin-bottom:5px;}
 .stat .v{font-size:14px;font-weight:600;}
@@ -2994,49 +3131,53 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
     <button class="subtab active" data-sub="nodes-list">节点列表</button>
     <button class="subtab" data-sub="nodes-add">新增节点</button>
   </div>
-  <div id="sub-nodes-add" class="hidden">
-  <div class="card">
-    <details id="guideDetails" open>
-      <summary>新手必读部署指南：协议推荐原因 & 到底要不要绑域名？（附一键建节点）</summary>
-      <div class="guide-grid">
-        <div class="guide-box">
-          <h3>1. 主力首选：VLESS + Reality + Vision <span class="tag tag-ok">强烈推荐 · 免域名</span></h3>
-          <p><strong>推荐原因：</strong>目前抗封锁与隐蔽性最强。借用 Mozilla/微软/苹果等大厂网站完成真实 TLS 握手，<strong>无需买域名、无需签发证书、永不过期</strong>，握手延迟极低，适合一切线路做日常主力。</p>
-          <div style="display:flex;gap:8px;margin-top:10px;">
-            <input id="rPort" placeholder="端口(留空随机)" style="width:125px;">
-            <input id="rSni" value="addons.mozilla.org" placeholder="伪装域名 SNI">
-            <button class="b-pri" data-act="quick-create" data-proto="reality">一键部署 Reality</button>
-          </div>
-        </div>
-        <div class="guide-box">
-          <h3>2. 跨洋速度档：Hysteria2 <span class="tag tag-warn">高延迟提速 · 免域名可用</span></h3>
-          <p><strong>推荐原因：</strong>基于 QUIC/UDP 协议，专为<strong>美西跨洋高延迟（如洛杉矶）或晚高峰高丢包线路</strong>设计，单连接即可跑满本地家宽。自用直接采用内置自签证书即可；带宽请按实际家宽填写。</p>
-          <div style="display:flex;gap:8px;margin-top:10px;">
-            <input id="hPort" placeholder="UDP端口(随机)" style="width:125px;">
-            <input id="hDown" value="300" placeholder="下行Mbps" style="width:95px;">
-            <button class="b-pri" data-act="quick-create" data-proto="hysteria2">一键部署 HY2</button>
-          </div>
-        </div>
-        <div class="guide-box">
-          <h3>3. Shadowsocks 2022 <span class="tag tag-ok">链式中转 · 2022-blake3</span></h3>
-          <p><strong>推荐原因：</strong>2022-blake3-aes-128-gcm 抗重放攻击，适合做链式代理/中转落地；多用户同端口，每用户独立密钥。</p>
-          <div style="display:flex;gap:8px;margin-top:10px;">
-            <input id="sPort" placeholder="端口(40000-49999随机)" style="width:155px;">
-            <button class="b-pri" data-act="quick-create" data-proto="shadowsocks">一键部署 SS2022</button>
-          </div>
-        </div>
-        <div class="guide-box">
-          <h3>4. 到底需不需要绑定自己的域名？</h3>
-          <p>
-            • <strong>90% 个人自用建议【不绑域名】</strong>：省钱、免开 80 端口验证、不会因 90 天续签失败断网，更不会在公开 SSL 证书透明度日志（CT Log）中暴露你的 VPS IP。<br>
-            • <strong>何时才绑域名？</strong>① 多机经常换 IP（改 DNS 免改客户端）；② 想消除本面板首次打开的自签提示（建议用闲置域名申请 <code>*.xxx</code> 通配符证书在下方替换，切勿使用正规主站域名）。<br>
-            • <strong>为何没有 VMess？</strong>VMess 开销大且特征陈旧易被识别封端口，已淘汰。
-          </p>
-        </div>
-      </div>
-    </details>
-  </div>
-  </div>
+ <div id="sub-nodes-add" class="hidden">
+<div class="card">
+<strong style="font-size:15px;">快速新增节点</strong>
+<div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">不用展开指南，直接填端口点一键部署；协议怎么选、要不要绑域名，见下方指南。</div>
+<div style="display:flex;gap:18px;flex-wrap:wrap;align-items:flex-end;">
+<div style="display:flex;gap:8px;align-items:flex-end;">
+<label class="fld"><span class="fld-t">Reality 端口（留空随机）</span><input id="rPort" placeholder="端口(留空随机)" style="width:125px;"></label>
+<label class="fld" style="width:200px;"><span class="fld-t">伪装域名 SNI</span><input id="rSni" value="addons.mozilla.org" placeholder="伪装域名 SNI"></label>
+<button class="b-pri" data-act="quick-create" data-proto="reality">一键部署 Reality</button>
+</div>
+<div style="display:flex;gap:8px;align-items:flex-end;">
+<label class="fld"><span class="fld-t">HY2 UDP 端口（留空随机）</span><input id="hPort" placeholder="UDP端口(随机)" style="width:125px;"></label>
+<label class="fld"><span class="fld-t">下行 Mbps</span><input id="hDown" value="300" placeholder="下行Mbps" style="width:95px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="hysteria2">一键部署 HY2</button>
+</div>
+<div style="display:flex;gap:8px;align-items:flex-end;">
+<label class="fld"><span class="fld-t">SS2022 端口（40000-49999 随机）</span><input id="sPort" placeholder="端口(40000-49999随机)" style="width:155px;"></label>
+<button class="b-pri" data-act="quick-create" data-proto="shadowsocks">一键部署 SS2022</button>
+</div>
+</div>
+<details id="guideDetails" open style="margin-top:14px;">
+<summary>新手必读部署指南：协议推荐原因 & 到底要不要绑域名？</summary>
+<div class="guide-grid">
+<div class="guide-box">
+<h3>1. 主力首选：VLESS + Reality + Vision <span class="tag tag-ok">强烈推荐 · 免域名</span></h3>
+<p><strong>推荐原因：</strong>借用 Mozilla/微软/苹果等大厂网站完成真实 TLS 握手，在常见检测下抗封锁与隐蔽性较好，<strong>无需买域名、无需签发证书、密钥长期有效</strong>（不像域名证书要 90 天续签一次）；但 SNI 目标站策略变化或被针对性封锁时仍可能失效，没有“永不过期”的保证。握手延迟极低，适合一切线路做日常主力。</p>
+</div>
+<div class="guide-box">
+<h3>2. 跨洋速度档：Hysteria2 <span class="tag tag-warn">高延迟提速 · 免域名可用</span></h3>
+<p><strong>推荐原因：</strong>基于 QUIC/UDP 协议，专为<strong>美西跨洋高延迟（如洛杉矶）或晚高峰高丢包线路</strong>设计，在 VPS 出口带宽与线路条件允许时，单连接可接近跑满本地家宽（实际速度取 VPS 出口带宽、线路质量、本地家宽三者中的最小值）。自用直接采用内置自签证书即可；带宽请按实际家宽填写。</p>
+</div>
+<div class="guide-box">
+<h3>3. Shadowsocks 2022 <span class="tag tag-ok">链式中转 · 2022-blake3</span></h3>
+<p><strong>推荐原因：</strong>2022-blake3-aes-128-gcm 抗重放攻击，适合做链式代理/中转落地；多用户同端口，每用户独立密钥。</p>
+</div>
+<div class="guide-box">
+<h3>4. 到底需不需要绑定自己的域名？</h3>
+<p>
+• <strong>90% 个人自用建议</strong>：省钱、免开 80 端口验证、不会因 90 天续签失败断网，也不必在公开 SSL 证书透明度日志（CT Log）里留下 VPS IP 的办证记录。但注意：不绑域名≠隐藏 IP——DNS 解析记录、SNI 目标站的访问日志、流量特征分析仍可能暴露 VPS IP；如需隐藏 IP，仍要配合中转/落地等手段。<br>
+• <strong>何时才绑域名？</strong>① 多机经常换 IP（改 DNS 免改客户端）；② 想消除本面板首次打开的自签提示（建议用闲置域名申请 <code>*.xxx</code> 通配符证书在下方替换，切勿使用正规主站域名）。<br>
+• <strong>为何没有 VMess？</strong>VMess 开销大且特征陈旧易被识别封端口，已淘汰。
+</p>
+</div>
+</div>
+</details>
+</div>
+</div>
   <div id="sub-nodes-list">
   <div id="editBox" class="card hidden">
     <div class="flex">
@@ -3044,12 +3185,12 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <button class="b-sec" data-act="close-edit">取消</button>
     </div>
     <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">只改提交的字段；改 Reality 的 SNI 只改 server_name 与握手目标，不动私钥；改端口会检查冲突与系统进程占用</div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;">
-      <input id="ePort" placeholder="端口（留空不改）" style="width:130px;">
-      <input id="eSni" placeholder="SNI（留空不改）" style="width:220px;">
-      <input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;">
-      <input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;">
-      <input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+      <label class="fld"><span class="fld-t">端口（留空不改）</span><input id="ePort" placeholder="端口（留空不改）" style="width:130px;"></label>
+      <label class="fld"><span class="fld-t">SNI（留空不改）</span><input id="eSni" placeholder="SNI（留空不改）" style="width:220px;"></label>
+      <label class="fld"><span class="fld-t">下行 Mbps（HY2，留空不改）</span><input id="eDown" placeholder="下行 Mbps（HY2，留空不改）" style="width:170px;"></label>
+      <label class="fld"><span class="fld-t">上行 Mbps（HY2，留空不改）</span><input id="eUp" placeholder="上行 Mbps（HY2，留空不改）" style="width:170px;"></label>
+      <label class="fld"><span class="fld-t">新密码（留空不改；VLESS 为全部用户换 UUID）</span><input id="ePwd" placeholder="新密码（留空不改；VLESS 为全部用户换 UUID）" style="width:280px;"></label>
       <button class="b-pri" data-act="submit-edit">保存修改</button>
     </div>
   </div>
@@ -3077,8 +3218,8 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
           <h3>方式 A：填写服务器已有证书文件路径</h3>
           <p style="margin-bottom:8px;">适合已通过 <code>lgw</code> 菜单、acme.sh 或 1Panel 签好证书的用户：</p>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            <input id="certPathIn" placeholder="证书公钥路径，如 /etc/lgw-box/tls/sub.example.com.crt">
-            <input id="keyPathIn" placeholder="证书私钥路径，如 /etc/lgw-box/tls/sub.example.com.key">
+            <label class="fld"><span class="fld-t">证书公钥路径（服务器已有文件）</span><input id="certPathIn" placeholder="证书公钥路径，如 /etc/lgw-box/tls/sub.example.com.crt"></label>
+            <label class="fld"><span class="fld-t">证书私钥路径（服务器已有文件）</span><input id="keyPathIn" placeholder="证书私钥路径，如 /etc/lgw-box/tls/sub.example.com.key"></label>
             <div style="display:flex;gap:8px;">
               <button class="b-pri" data-act="apply-cert-path">校验并应用路径证书</button>
               <button class="b-sec" data-act="reset-self-cert">恢复默认自签证书</button>
@@ -3087,14 +3228,16 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         </div>
         <div class="guide-box">
           <h3>方式 B：选择本地证书文件上传 / 粘贴 PEM 内容</h3>
-          <div style="display:flex;gap:8px;margin-bottom:8px;font-size:12px;color:var(--sub);align-items:center;">
-            <span>选择文件：</span>
-            <input type="file" accept=".crt,.pem,.cer" data-target="certPemIn" style="padding:4px;">
-            <input type="file" accept=".key,.pem" data-target="keyPemIn" style="padding:4px;">
+          <div style="display:flex;gap:14px;margin-bottom:8px;align-items:flex-end;flex-wrap:wrap;">
+            <label class="fld"><span class="fld-t">① 证书公钥文件（.crt / .pem / .cer）</span>
+            <input type="file" accept=".crt,.pem,.cer" data-target="certPemIn" style="padding:4px;"></label>
+            <label class="fld"><span class="fld-t">② 证书私钥文件（.key / .pem）</span>
+            <input type="file" accept=".key,.pem" data-target="keyPemIn" style="padding:4px;"></label>
           </div>
+          <div style="font-size:12px;color:var(--sub);margin-bottom:8px;">两个文件不要选反：公钥文件进上面证书框，私钥文件进下面私钥框；也可以直接在下方粘贴 PEM 内容。</div>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            <textarea id="certPemIn" rows="2" placeholder="粘贴证书全文 (-----BEGIN CERTIFICATE----- ...)"></textarea>
-            <textarea id="keyPemIn" rows="2" placeholder="粘贴私钥全文（PEM 格式）"></textarea>
+            <label class="fld"><span class="fld-t">证书 PEM 全文（公钥）</span><textarea id="certPemIn" rows="2" placeholder="粘贴证书全文 (-----BEGIN CERTIFICATE----- ...)"></textarea></label>
+            <label class="fld"><span class="fld-t">私钥 PEM 全文（私钥）</span><textarea id="keyPemIn" rows="2" placeholder="粘贴私钥全文（PEM 格式）"></textarea></label>
             <button class="b-pri" data-act="apply-cert-pem">校验并上传替换证书</button>
           </div>
         </div>
@@ -3109,14 +3252,20 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
         <strong style="font-size:15px;">多协议同步用户管理（与 SSH 终端 `lgw` 命令实时互通）</strong>
         <div style="font-size:12px;color:var(--sub);margin-top:3px;">仅限字母/数字/下划线；默认同步全部协议，选某个协议时只加进该协议；「轮换密钥」只换选中协议里该用户的凭据</div>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;">
-        <input id="gName" placeholder="用户名 (如 phone / pad_1)" style="width:205px;">
-        <input id="gUuid" placeholder="自定义 UUID/密码 (留空随机)" style="width:225px;">
-        <select id="gScope" style="width:150px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"><option value="all">全部协议</option></select>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+        <label class="fld"><span class="fld-t">用户名</span><input id="gName" placeholder="用户名 (如 phone / pad_1)" style="width:205px;"></label>
+        <label class="fld"><span class="fld-t">自定义 UUID/密码（留空随机）</span><input id="gUuid" placeholder="自定义 UUID/密码 (留空随机)" style="width:225px;"></label>
+        <label class="fld"><span class="fld-t">同步范围</span><select id="gScope" style="width:150px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"><option value="all">全部协议</option></select></label>
         <button class="b-pri" data-act="add-user">+ 新增用户</button>
         <button class="b-sec" data-act="rotate-user">轮换密钥</button>
       </div>
     </div>
+    <div id="scopeHint" style="font-size:12px;color:var(--sub);margin-top:8px;">将添加到：全部协议</div>
+  </div>
+  <div class="card">
+    <strong style="font-size:15px;">现有账户总览</strong>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">按协议列出当前全部用户；凭据默认遮挡，点“显示”查看单个（与节点列表同一套遮挡规则）。</div>
+    <div id="userOverview" style="font-size:13px;">加载中…</div>
   </div>
   </div>
   <div class="page hidden" id="page-sub">
@@ -3135,23 +3284,23 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div class="card">
     <details open>
       <summary>中继 / 链式代理（国内入口机 → 落地机，单跳）</summary>
-      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-        <input id="rlTag" placeholder="中继名（如 hk1）" style="width:120px;">
-        <select id="rlProto" style="width:130px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;">
+      <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+        <label class="fld"><span class="fld-t">中继名</span><input id="rlTag" placeholder="中继名（如 hk1）" style="width:120px;"></label>
+        <label class="fld"><span class="fld-t">协议</span><select id="rlProto" style="width:130px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;">
           <option value="vless">VLESS</option>
           <option value="hysteria2">Hysteria2</option>
           <option value="trojan">Trojan</option>
-        </select>
-        <input id="rlServer" placeholder="落地服务器域名/IP" style="width:180px;">
-        <input id="rlPort" placeholder="端口" style="width:90px;">
-        <input id="rlCred" placeholder="凭据（UUID/密码）" style="width:200px;">
-        <select id="rlInbound" style="width:170px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"></select>
+        </select></label>
+        <label class="fld"><span class="fld-t">落地服务器域名/IP</span><input id="rlServer" placeholder="落地服务器域名/IP" style="width:180px;"></label>
+        <label class="fld"><span class="fld-t">端口</span><input id="rlPort" placeholder="端口" style="width:90px;"></label>
+        <label class="fld"><span class="fld-t">凭据（UUID/密码）</span><input id="rlCred" placeholder="凭据（UUID/密码）" style="width:200px;"></label>
+        <label class="fld"><span class="fld-t">接入入站</span><select id="rlInbound" style="width:170px;background:#0f172a;border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;"></select></label>
         <button class="b-pri" data-act="add-relay">+ 添加中继</button>
       </div>
-      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;">
-        <input id="rlSni" placeholder="SNI（可选，默认填服务器地址）" style="width:220px;">
-        <input id="rlPbk" placeholder="Reality 公钥 pbk（VLESS 中继可选）" style="width:260px;">
-        <input id="rlSid" placeholder="short_id（可选）" style="width:130px;">
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;align-items:flex-end;">
+        <label class="fld"><span class="fld-t">SNI（可选，默认填服务器地址）</span><input id="rlSni" placeholder="SNI（可选，默认填服务器地址）" style="width:220px;"></label>
+        <label class="fld"><span class="fld-t">Reality 公钥 pbk（VLESS 中继可选）</span><input id="rlPbk" placeholder="Reality 公钥 pbk（VLESS 中继可选）" style="width:260px;"></label>
+        <label class="fld"><span class="fld-t">short_id（可选）</span><input id="rlSid" placeholder="short_id（可选）" style="width:130px;"></label>
       </div>
       <div id="relayList" style="margin-top:12px;"></div>
     </details>
@@ -3166,8 +3315,8 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div class="card">
     <strong style="font-size:15px;">面板端口</strong>
     <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。</div>
-    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-      <input id="setPortIn" placeholder="新端口，如 2012" style="width:160px;">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
+      <label class="fld"><span class="fld-t">新端口</span><input id="setPortIn" placeholder="新端口，如 2012" style="width:160px;"></label>
       <button class="b-pri" data-act="set-port">保存并重启面板</button>
     </div>
   </div>
@@ -3199,10 +3348,10 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
     <strong style="font-size:15px;">修改密码（用户名可一起改）</strong>
     <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前用户名：<code id="setUserCur">-</code>；改完立即生效，旧密码与旧会话立即失效，请用新密码重新登录。新密码至少 8 位，建议 12 位以上混合字符。</div>
     <div style="display:flex;flex-direction:column;gap:8px;max-width:420px;">
-      <input id="pwOld" type="password" placeholder="旧密码" autocomplete="current-password">
-      <input id="pwNew" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password">
-      <input id="pwNew2" type="password" placeholder="再输一次新密码" autocomplete="new-password">
-      <input id="pwUser" placeholder="新用户名（可选，留空不改）" autocomplete="off">
+      <label class="fld"><span class="fld-t">旧密码</span><input id="pwOld" type="password" placeholder="旧密码" autocomplete="current-password"></label>
+      <label class="fld"><span class="fld-t">新密码（至少 8 位）</span><input id="pwNew" type="password" placeholder="新密码（至少 8 位）" autocomplete="new-password"></label>
+      <label class="fld"><span class="fld-t">再输一次新密码</span><input id="pwNew2" type="password" placeholder="再输一次新密码" autocomplete="new-password"></label>
+      <label class="fld"><span class="fld-t">新用户名（可选，留空不改）</span><input id="pwUser" placeholder="新用户名（可选，留空不改）" autocomplete="off"></label>
       <div><button class="b-pri" data-act="change-password">确认修改密码</button></div>
     </div>
   </div>
@@ -3243,7 +3392,7 @@ async function cp(text,tip='已复制到剪贴板'){
 async function copyAllBase64(){
   if(!allUris.length)return msg('当前还没有节点，请先在指南卡片点击「一键部署 Reality」');
   // 复制前二次校验（#41）：公网 IP 拿不到时链接里是 YOUR_SERVER_IP，须提醒手动改主机名
-  if(window._pubIpFailed && !confirm('公网 IP 获取失败，链接里还是 YOUR_SERVER_IP，导入后需手动改主机名。仍要复制吗？'))return;
+  if(window._pubIpFailed && !confirm('公网 IP 获取失败，复制的链接里还是 YOUR_SERVER_IP，导入后需手动把主机名改成 VPS 公网 IP 才能用。影响：仅本次复制的链接不可直接导入，节点本身不受影响。恢复：等网络恢复后刷新页面再复制一次即可。仍要复制吗？'))return;
   const b64=btoa(unescape(encodeURIComponent(allUris.join('\\n'))));
   await cp(b64,'已复制整机分享内容！打开 v2rayN / FlClash / Karing / Shadowrocket 直接粘贴导入即可（节点变更后需重新复制导入，不会自动同步）');
 }
@@ -3275,7 +3424,7 @@ async function applyCertPem(){
   if(r.ok){document.getElementById('certPemIn').value='';document.getElementById('keyPemIn').value='';refresh();}
 }
 async function resetSelfCert(){
-  if(!confirm('确定恢复为内置的 10 年期 ECDSA 自签名证书吗？'))return;
+  if(!confirm('确定恢复为内置的 10 年期 ECDSA 自签名证书吗？影响：浏览器又会提示证书不受信任（需点“高级 → 继续前往”），已同步到节点的域名证书不受影响。恢复：之后可随时在“方式 A / 方式 B”重新上传域名证书恢复绿锁。'))return;
   const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'reset_self'})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3295,7 +3444,7 @@ async function quickCreate(proto, force){
   // F11：同协议节点已存在时弹确认框，确认后带 force=true 再调一次
   if(r.confirm_required&&r.existing){
     const ex=r.existing;
-    if(confirm('已存在节点 ['+ex.tag+']（端口 '+ex.port+'，'+ex.users+' 个用户），重新部署将覆盖'+(proto==='reality'?'并轮换 Reality 密钥':'')+'，确认吗？')){
+    if(confirm('已存在节点 ['+ex.tag+']（端口 '+ex.port+'，'+ex.users+' 个用户），重新部署将覆盖'+(proto==='reality'?'并轮换 Reality 密钥，旧的 Reality 订阅链接立即失效':'，该协议全部用户的凭据都会换新，旧订阅链接立即失效')+'。影响：该协议 '+ex.users+' 个用户需重新导入新订阅。恢复：覆盖没有自动备份，旧密钥无法找回——确认前请先在订阅页保存好当前订阅链接；覆盖后只能用新订阅重新导入。确认吗？')){
       return quickCreate(proto, true);
     }
     return;
@@ -3304,14 +3453,15 @@ async function quickCreate(proto, force){
   if(r.ok)refresh();
 }
 async function delNode(file,tag){
-  if(!confirm('确定删除整个协议节点 ['+tag+'] ('+file+') 吗？'))return;
+  if(!confirm('确定删除整个协议节点 ['+tag+'] ('+file+') 吗？影响：该节点全部用户立即断线，其订阅链接失效，且删除不可撤销（面板不保留节点备份）。恢复：删错了只能重新部署同协议节点、重新加用户、重新发订阅；确认前请先在订阅页保存好链接。'))return;
   const r=await req('/api/nodes/delete',{method:'POST',body:JSON.stringify({file})});
   msg(r.message||r.error);
   if(r.ok)refresh();
 }
 async function refresh(){
   try{
-    const d=await req('/api/dashboard');
+    // CUE §2：把当前访问地址（origin+BASE_PATH）当 pub 带给 dashboard，二维码按它拼可信域名
+    const d=await req('/api/dashboard?pub='+encodeURIComponent(location.origin+BASE_PATH));
     document.getElementById('loadingBox').classList.add('hidden');
     document.getElementById('loginBox').classList.add('hidden');
     document.getElementById('mainBox').classList.remove('hidden');
@@ -3342,13 +3492,29 @@ async function refresh(){
       }else{cw.classList.add('hidden');}
     }
     // 证书“同时应用到以下节点”勾选列表（#42）
-    document.getElementById('certNodeList').innerHTML=(d.inbounds||[]).map(ib=>`<label style="display:flex;gap:5px;align-items:center;cursor:pointer;"><input type="checkbox" class="certNodeCb" value="${esc(ib.file)}" style="width:auto;">${esc(ib.tag)} (${esc(ib.type)})</label>`).join('')||'<span style="color:var(--sub);">暂无节点</span>';
+    // CUE §7：证书替换不给 Reality 节点渲染勾选框（后端本来就跳过 Reality，前端也不再显示，避免误勾）
+    const _certIbs=(d.inbounds||[]).filter(ib=>ib.security!=='reality');
+    document.getElementById('certNodeList').innerHTML=_certIbs.map(ib=>`<label style="display:flex;gap:5px;align-items:center;cursor:pointer;"><input type="checkbox" class="certNodeCb" value="${esc(ib.file)}" style="width:auto;">${esc(ib.tag)} (${esc(ib.type)})</label>`).join('')||'<span style="color:var(--sub);">'+((d.inbounds||[]).length?'仅有 Reality 节点，不参与证书替换（其 server_name 是握手目标站）':'暂无节点')+'</span>';
     if(d.inbounds&&d.inbounds.length){document.getElementById('guideDetails').open=false;}
     // F9：用户管理协议下拉（全部协议 + 各入站标签）
     const scopeSel=document.getElementById('gScope');
     const curScope=scopeSel.value||'all';
     scopeSel.innerHTML='<option value="all">全部协议</option>'+(d.inbounds||[]).map(ib=>`<option value="${esc(ib.tag)}">${esc(ib.tag)}</option>`).join('');
     if([...scopeSel.options].some(o=>o.value===curScope))scopeSel.value=curScope;
+    updateScopeHint();
+    // CUE §5：用户管理页现有账户总览（按协议分组，凭据默认遮挡，显示按钮复用 toggle-cred 委托）
+    const uo=document.getElementById('userOverview');
+    if(uo){
+      const _uibs=(d.inbounds||[]).filter(ib=>(ib.users||[]).length);
+      uo.innerHTML=_uibs.length?_uibs.map(ib=>`
+        <div style="padding:8px 0;border-bottom:1px solid var(--border);">
+          <strong>${esc(ib.tag)}</strong> <span class="tag tag-proto">${esc(ib.type)}</span>
+          <span style="color:var(--sub);font-size:12px;margin-left:8px;">端口 ${esc(ib.port)}${ib.security==='reality'?' · Reality':''}</span>
+          <div style="margin-top:4px;display:flex;flex-direction:column;gap:4px;">
+            ${ib.users.map(u=>`<div><span>${esc(u.name)}</span> <code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code> <button class="b-sec" data-act="toggle-cred" style="padding:2px 8px;font-size:12px;">显示</button></div>`).join('')}
+          </div>
+        </div>`).join(''):'<span style="color:var(--sub);">暂无用户，先在上方新增。</span>';
+    }
     // F6：中继入站下拉 + 中继列表
     const rlSel=document.getElementById('rlInbound');
     const curRl=rlSel.value;
@@ -3383,7 +3549,8 @@ async function refresh(){
       const rows=ib.users.map(u=>`
         <tr>
           <td><strong>${esc(u.name)}</strong></td>
-          <td><code>${esc(u.credential)}</code></td>
+          <td><code class="credCell" data-cred="${esc(u.credential)}">${esc(maskCred(u.credential))}</code>
+            <button class="b-sec" data-act="toggle-cred" style="margin-left:6px;padding:2px 8px;font-size:12px;">显示</button></td>
           <td>
             ${u.uri?`<button class="b-sec" data-act="copy-uri" data-uri="${esc(u.uri)}">复制节点链接</button>`:'-'}
             <button class="b-del" style="margin-left:6px;" data-act="del-user" data-prefix="${esc(u.prefix)}" data-cred="${esc(u.credential)}">删除用户</button>
@@ -3399,7 +3566,7 @@ async function refresh(){
             <span style="color:var(--sub);font-size:12px;margin-left:10px;">云安全组需放行: <strong>${fwProto} ${ib.port}</strong> | 安全: ${esc(ib.security)} ${ib.sni?'('+esc(ib.sni)+')':''}${speedTxt}</span>
           </div>
           <div style="display:flex;gap:8px;">
-            <button class="b-sec" data-act="focus-add-user">＋ 加用户</button>
+            <button class="b-sec" data-act="focus-add-user" data-tag="${esc(ib.tag)}">＋ 加用户</button>
             <button class="b-sec" data-act="open-edit" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}" data-type="${esc(ib.type)}" data-port="${esc(ib.port)}" data-sni="${esc(ib.sni||'')}" data-up="${esc(ib.up_mbps||'')}" data-down="${esc(ib.down_mbps||'')}">编辑节点</button>
             <button class="b-sec" style="color:var(--err);" data-act="del-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}">删除此协议节点</button>
           </div>
@@ -3433,13 +3600,13 @@ async function rotateUser(){
   const name=document.getElementById('gName').value.trim();
   const scope=document.getElementById('gScope').value;
   if(!name)return msg('请先填写要轮换密钥的用户名（如 phone）');
-  if(!confirm('确定为用户 ['+name+'] 在'+(scope==='all'?'全部协议':scope)+'轮换密钥吗？旧链接立即失效，需重新复制订阅。'))return;
+  if(!confirm('确定为用户 ['+name+'] 在'+(scope==='all'?'全部协议':scope)+'轮换密钥吗？影响：旧链接立即失效，该用户在所选范围内的节点上会断线。恢复：轮换后在节点列表或订阅页复制该用户的新链接重新导入；旧密钥无法找回。'))return;
   const r=await req('/api/users/rotate',{method:'POST',body:JSON.stringify({prefix:name,scope})});
   msg(r.message||r.error);
   if(r.ok)refresh();
 }
 async function delUser(prefix,credential){
-  if(!confirm('确认从'+(document.getElementById('gScope').value==='all'?'所有节点':document.getElementById('gScope').value)+'中同步删除用户 ['+prefix+'] 吗？'))return;
+  if(!confirm('确认从'+(document.getElementById('gScope').value==='all'?'所有节点':document.getElementById('gScope').value)+'中同步删除用户 ['+prefix+'] 吗？影响：该用户在所选范围内的全部节点上立即断线，其链接失效，且删除不可撤销。恢复：删错了用相同用户名重新新增即可（会生成新凭据，需重新发订阅）。'))return;
   const r=await req('/api/users/delete',{method:'POST',body:JSON.stringify({prefix,credential,scope:document.getElementById('gScope').value})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3482,43 +3649,57 @@ async function refreshTraffic(){
     document.getElementById('tByInbound').innerHTML=rows?('按入站累计：<br>'+rows):'暂无分入站累计（有连接产生流量后显示）';
   }catch(e){}
 }
+function maskSubUrl(url){
+  // CUE §4：订阅链接默认遮挡 token，只留前 8 位，其余打码；复制仍是完整链接
+  url=String(url);
+  const i=url.indexOf('/sub/');
+  if(i<0)return '••••••••';
+  const pre=url.slice(0,i+5);
+  const rest=url.slice(i+5);
+  const q=rest.indexOf('?');
+  const tok=q<0?rest:rest.slice(0,q);
+  const suf=q<0?'':rest.slice(q);
+  return pre+tok.slice(0,8)+'…'+suf;
+}
+async function loadSubQr(el){
+  // 二维码按需加载：优先用 dashboard 下发的 SVG（免单独请求，生产环境曾因单独拉取失败全挂）；
+  // 下发的没有再调 /api/sub/qr 兜底，失败显示真实原因
+  const pre=(window._preQr||{})[el.dataset.key];
+  if(pre){el.innerHTML=pre;const svg=el.querySelector('svg');if(svg){svg.setAttribute('width','152');svg.setAttribute('height','152');}return;}
+  try{
+    const r=await req('/api/sub/qr?data='+encodeURIComponent(el.dataset.url));
+    if(r.ok&&r.svg){el.innerHTML=r.svg;el.querySelector('svg').setAttribute('width','152');el.querySelector('svg').setAttribute('height','152');}
+    else{el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码生成失败'+(r.error?'：'+esc(r.error):'')+'</span>';}
+  }catch(e){el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码加载失败：'+esc(e.message||'网络异常')+'</span>';}
+}
 async function renderSub(d){
   const box=document.getElementById('subList');
   if(!d.subscription||!d.subscription.urls){box.innerHTML='<span style="color:var(--sub);">订阅未就绪</span>';return;}
-  const s=d.status;
-  const host=(s.public_ip&&s.public_ip!=='YOUR_SERVER_IP')?s.public_ip:location.hostname;
-  const origin=(s.use_https?'https':'http')+'://'+host+':'+(s.panel_port||2012);
+  // CUE §2（老板确认）：订阅链接用当前访问地址（location.origin+BASE_PATH），
+  // 经域名访问就是域名 URL（证书可信），经 IP:2012 访问就是直连 URL；不再优先拼公网 IP
+  const origin=location.origin;
   const defs=[
     {key:'plain',label:'通用订阅（Base64 聚合，v2rayN / Shadowrocket 等直接导入）'},
     {key:'sing_box',label:'sing-box 原生 JSON（sing-box 1.10+ 客户端直接导入）'},
     {key:'mihomo',label:'Mihomo / Clash YAML（Clash / Mihomo 客户端导入）'},
   ];
+  // CUE §4：订阅链接与二维码默认遮挡，按需揭示；复制按钮照常复制完整链接
+  window._preQr=d.subscription.qr||{};
   box.innerHTML=defs.map(df=>{
     const url=origin+BASE_PATH+d.subscription.urls[df.key];
-    return `<div style="margin-bottom:14px;">
+    return `<div class="subBlock" data-key="${df.key}" style="margin-bottom:14px;">
       <div style="font-size:13px;margin-bottom:6px;">${esc(df.label)}</div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;">
-        <code style="flex:1;min-width:260px;">${esc(url)}</code>
+        <code class="subUrl" data-url="${esc(url)}" style="flex:1;min-width:260px;">${esc(maskSubUrl(url))}</code>
+        <button class="b-sec" data-act="toggle-sub">显示</button>
         <button class="b-sec" data-act="copy-sub" data-url="${esc(url)}">复制链接</button>
       </div>
-      <div class="qrBox" data-key="${df.key}" data-url="${esc(url)}" style="margin-top:8px;background:#fff;padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;"><span style="color:#64748b;font-size:12px;">二维码加载中…</span></div>
+      <div class="qrBox" data-key="${df.key}" data-url="${esc(url)}" style="margin-top:8px;background:#fff;padding:8px;border-radius:8px;width:168px;height:168px;display:flex;align-items:center;justify-content:center;"><span style="color:#64748b;font-size:12px;">二维码已隐藏，点击“显示”查看</span></div>
     </div>`;
   }).join('');
-  // 二维码：优先用 dashboard 下发的 SVG（免单独请求，生产环境曾因单独拉取失败全挂）；
-  // 下发的没有（公网 IP 拿不到时）再调 /api/sub/qr 兜底，失败显示真实原因
-  const preQr=d.subscription.qr||{};
-  box.querySelectorAll('.qrBox').forEach(async el=>{
-    const pre=preQr[el.dataset.key];
-    if(pre){el.innerHTML=pre;const svg=el.querySelector('svg');if(svg){svg.setAttribute('width','152');svg.setAttribute('height','152');}return;}
-    try{
-      const r=await req('/api/sub/qr?data='+encodeURIComponent(el.dataset.url));
-      if(r.ok&&r.svg){el.innerHTML=r.svg;el.querySelector('svg').setAttribute('width','152');el.querySelector('svg').setAttribute('height','152');}
-      else{el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码生成失败'+(r.error?'：'+esc(r.error):'')+'</span>';}
-    }catch(e){el.innerHTML='<span style="color:#ef4444;font-size:12px;">二维码加载失败：'+esc(e.message||'网络异常')+'</span>';}
-  });
 }
 async function rotateSub(){
-  if(!confirm('确定重置订阅 token 吗？旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。'))return;
+  if(!confirm('确定重置订阅 token 吗？影响：旧的三个订阅链接立即失效，所有客户端需重新扫码/导入。恢复：重置后在订阅管理页复制新的三个链接/二维码重新发给客户端；旧 token 无法找回，旧链接永久失效。'))return;
   const r=await req('/api/sub/rotate',{method:'POST'});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3541,7 +3722,7 @@ async function addRelay(){
   if(r.ok){document.getElementById('rlTag').value='';document.getElementById('rlCred').value='';refresh();}
 }
 async function delRelay(tag){
-  if(!confirm('确定删除中继 relay-'+tag+' 吗？对应入站恢复直连。'))return;
+  if(!confirm('确定删除中继 relay-'+tag+' 吗？影响：对应入站恢复直连，不再经落地机出站。恢复：删错了按原参数（服务器、端口、凭据）在中继页重新添加即可；确认前请记下该中继的参数。'))return;
   const r=await req('/api/relay/delete',{method:'POST',body:JSON.stringify({tag})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -3594,8 +3775,8 @@ async function togglePanelMode(){
   const cur = window._panelUseHttps !== false;
   const target = !cur;
   const warn = target
-    ? '确定要把面板切换为 HTTPS 加密模式吗？切换后面板将重启，地址会变成 https://服务器IP:'+(window._panelPort||2012)+'/，请用新地址重新打开。'
-    : '确定要把面板切换为 HTTP 明文模式吗？切换后：① 面板只监听 127.0.0.1，公网无法直接访问（需 SSH 隧道）；② 登录密码明文传输，公网务必切回 HTTPS；③ 建议用安全组白名单限制来源 IP。面板将重启，地址会变成 http://服务器IP:'+(window._panelPort||2012)+'/。';
+    ? '确定要把面板切换为 HTTPS 加密模式吗？切换后面板将重启，地址会变成 https://服务器IP:'+(window._panelPort||2012)+'/，请用新地址重新打开（浏览器仍显示旧地址时请手动改）。恢复：切完如打不开，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切回 HTTP。'
+    : '确定要把面板切换为 HTTP 明文模式吗？切换后：① 面板只监听 127.0.0.1，公网无法直接访问（需 SSH 隧道）；② 登录密码明文传输，公网务必切回 HTTPS；③ 建议用安全组白名单限制来源 IP。面板将重启。恢复：万一切完面板打不开了，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 7 切换回 HTTPS；或直接执行 python3 /etc/lgw-box/panel/server.py --port '+(window._panelPort||2012)+' --https --init-only 再 systemctl restart lgw-box-panel。';
   if(!confirm(warn)) return;
   const r=await req('/api/mode/set',{method:'POST',body:JSON.stringify({use_https:target})});
   msg(r.message||r.error);
@@ -3638,7 +3819,7 @@ async function loadSettings(){
 async function setPort(){
   const v=document.getElementById('setPortIn').value.trim();
   if(!v)return msg('请先填写新端口');
-  if(!confirm('确定把面板端口改为 '+v+' 吗？面板将重启，浏览器会自动跳到新端口。'))return;
+  if(!confirm('确定把面板端口改为 '+v+' 吗？影响：面板将重启，旧端口立即失效，浏览器会自动跳到新端口；节点端口不受影响。恢复：万一新端口打不开（被占用或安全组未放行），SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 2 自定义端口部署面板，填回原端口；或直接改 /etc/lgw-box/panel/auth.json 里的 port 再执行 systemctl restart lgw-box-panel。'))return;
   const r=await req('/api/settings/port',{method:'POST',body:JSON.stringify({port:v})});
   msg(r.message||r.error);
   if(r.ok&&r.port){
@@ -3658,7 +3839,7 @@ async function changePassword(){
   const newUser=document.getElementById('pwUser').value.trim();
   if(!oldPw||!newPw||!newPw2)return msg('请完整填写旧密码与两次新密码');
   if(newPw!==newPw2)return msg('两次新密码不一致');
-  if(!confirm('确定修改密码吗？改完旧密码立即失效，需用新密码重新登录。'))return;
+  if(!confirm('确定修改密码吗？影响：旧密码与当前会话立即失效，需用新密码重新登录。恢复：万一忘了新密码，SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 3 重置面板管理员用户名与密码，可直接重设（无需旧密码）。'))return;
   const r=await req('/api/password/change',{method:'POST',body:JSON.stringify({old_password:oldPw,new_password:newPw,new_username:newUser||undefined})});
   msg(r.message||r.error);
   if(r.ok){
@@ -3669,7 +3850,32 @@ async function changePassword(){
     setTimeout(()=>location.reload(),1600);
   }
 }
-function focusAddUser(){
+function maskCred(c){
+  // CUE §4：凭据默认遮挡，首尾各留 4 位便于区分；短凭据全打码
+  c=String(c||'');
+  if(c.length<=8)return '••••••••';
+  return c.slice(0,4)+'••••'+c.slice(-4);
+}
+function updateScopeHint(){
+  // CUE §3：表单上明确显示影响范围
+  const sel=document.getElementById('gScope');
+  const el=document.getElementById('scopeHint');
+  if(!sel||!el)return;
+  const scope=sel.value||'all';
+  if(scope==='all'){
+    const tags=[...sel.options].filter(o=>o.value!=='all').map(o=>o.value);
+    el.textContent='将添加到：全部协议'+(tags.length?'（'+tags.join('、')+'）':'（暂无节点）')+'，所有节点都会多出该用户';
+  }else{
+    el.textContent='将添加到：'+scope+'（仅此协议，其他协议不受影响）';
+  }
+}
+function focusAddUser(tag){
+  // CUE §3：从某节点点过来时，默认选中该节点的协议，不再默认“全部协议”，避免误扩到其他节点
+  if(tag){
+    const sel=document.getElementById('gScope');
+    if([...sel.options].some(o=>o.value===tag)){sel.value=tag;}
+  }
+  updateScopeHint();
   showPage('users');
   const el=document.getElementById('gName');
   el.scrollIntoView({behavior:'smooth',block:'center'});
@@ -3692,6 +3898,31 @@ document.addEventListener('click', async e=>{
   else if(act==='add-user')addGlobalUser();
   else if(act==='rotate-user')rotateUser();
   else if(act==='rotate-sub')rotateSub();
+  else if(act==='toggle-sub'){
+    // CUE §4：订阅链接与二维码按需揭示/遮挡；复制不受影响（复制按钮读 data-url 完整链接）
+    const block=el.closest('.subBlock');
+    if(!block)return;
+    const codeEl=block.querySelector('.subUrl');
+    const qrEl=block.querySelector('.qrBox');
+    const full=codeEl.dataset.url;
+    if(el.textContent==='显示'){
+      codeEl.textContent=full;
+      el.textContent='隐藏';
+      loadSubQr(qrEl);
+    }else{
+      codeEl.textContent=maskSubUrl(full);
+      el.textContent='显示';
+      qrEl.innerHTML='<span style="color:#64748b;font-size:12px;">二维码已隐藏，点击“显示”查看</span>';
+    }
+  }
+  else if(act==='toggle-cred'){
+    // CUE §4：节点凭据按需揭示/遮挡（每行独立）
+    const cell=el.parentElement.querySelector('.credCell');
+    if(!cell)return;
+    const full=cell.dataset.cred||'';
+    if(el.textContent==='显示'){cell.textContent=full;el.textContent='隐藏';}
+    else{cell.textContent=maskCred(full);el.textContent='显示';}
+  }
   else if(act==='copy-sub')navigator.clipboard.writeText(el.dataset.url).then(()=>msg('订阅链接已复制（扫码同样可用）'));
   else if(act==='add-relay')addRelay();
   else if(act==='del-relay')delRelay(el.dataset.tag);
@@ -3702,7 +3933,7 @@ document.addEventListener('click', async e=>{
   else if(act==='copy-uri')cp(el.dataset.uri,'节点链接已复制，可直接导入客户端！');
   else if(act==='del-user')delUser(el.dataset.prefix,el.dataset.cred);
   else if(act==='del-node')delNode(el.dataset.file,el.dataset.tag);
-  else if(act==='focus-add-user')focusAddUser();
+  else if(act==='focus-add-user')focusAddUser(el.dataset.tag);
   else if(act==='goto-page'){showPage(el.dataset.page);if(el.dataset.sub)showSub(el.dataset.sub);}
   else if(act==='change-password')changePassword();
   else if(act==='set-port')setPort();
@@ -3720,6 +3951,7 @@ document.addEventListener('change', e=>{
   if(el)readLocalFile(el,el.dataset.target);
 });
 document.getElementById('pIn').addEventListener('keydown',e=>{if(e.key==='Enter')login();});
+document.getElementById('gScope').addEventListener('change',updateScopeHint);
 document.getElementById('loginBtn').textContent = location.protocol==='https:' ? '安全登录 (HTTPS)' : '安全登录 (HTTP 明文)';
 refresh();
 </script>
@@ -3810,10 +4042,14 @@ class Handler(BaseHTTPRequestHandler):
             self.end_headers()
             self.wfile.write(raw)
             return
-        if self.path == "/api/dashboard":
+        _dash_parts = urllib.parse.urlsplit(self.path)
+        if _dash_parts.path == "/api/dashboard":
             if not self.authed():
                 return self.reply_json(401, {"ok": False, "error": "Unauthorized"})
-            return self.reply_json(200, {"ok": True, **collect_dashboard()})
+            # CUE §2：前端把当前访问地址（origin+BASE_PATH）当 pub 带来，二维码按它拼可信域名；
+            # 缺失/非法时 collect_dashboard 内部回退到直连 URL
+            _pub = (urllib.parse.parse_qs(_dash_parts.query).get("pub") or [""])[0]
+            return self.reply_json(200, {"ok": True, **collect_dashboard(_pub)})
         if self.path.startswith("/sub/"):
             # F1：订阅分发，免登录，token 在路径里；token 不对返回 404
             parts = urllib.parse.urlsplit(self.path)

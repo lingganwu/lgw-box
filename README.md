@@ -163,6 +163,6 @@ A：确认放行的是 UDP 端口（不是 TCP），再确认 `lgw` → `6` 已�
 
 ## 十、许可证
 
-本项目遵循 [AGPL-3.0 License](LICENSE)。早期版本源自 [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent)，已彻底重构为独立的 sing-box 单核心架构。本仓库为独立仓库，不再是 fork；上游 mack-a/v2ray-agent 按 AGPL-3.0 享有署名权。
+本项目遵循 [AGPL-3.0 License](LICENSE)。上游 [mack-a/v2ray-agent](https://github.com/mack-a/v2ray-agent) 按 AGPL-3.0 享有署名权。
 
 > 定位说明：本套件定位家庭自用，无流量统计、配额、到期与多管理员功能；给他人开账号请知悉此限制。
