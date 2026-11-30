@@ -71,14 +71,10 @@ lgw
 - 证书自动申请与自动发现：面板「SSL 证书设置」里填域名可直接自动申请证书（acme.sh，HTTP-01 单域名，EC-256，80 端口空闲走 standalone、被占走 webroot，签完自动应用到面板）；服务器上已有的证书（`/etc/lgw-box/tls/`、acme.sh、certbot、1Panel）会自动发现并列出，点一下就能用
 - 协议推荐与域名决策卡片：面板首页直接写明各协议优劣、推荐原因及是否需要域名
 
-**自定义访问路径与 Caddy 反代自动跟随：**
+**自定义访问路径（端口 + 路径直连）：**
 
-- 面板支持自定义访问路径（设置页「面板访问路径」）：**设什么路径，无端口访问就是什么路径**——设 `/lgw`，域名访问就是 `https://域名/lgw/`；设 `/panel` 就是 `https://域名/panel/`。`/lgw-panel/` 不是固定值，只是留空时的默认值；留空 = 跟随当前访问地址（面板自动推导）。
-- 面板经 Caddy 反代域名访问时，装面板会自动装一个 **Caddy 看守**（`modules/04_caddy_watch.sh`）：面板改访问路径或端口后，看守读 `auth.json` 里的 `base_path` / `port` / `use_https`，重写 Caddy 面板路由片段并 reload Caddy。改完立即触发（systemd path 单元监听标记），无 systemd 时 cron 每 2 分钟同步一次。
-- 看守只写自己的片段文件（默认 `/etc/caddy/lgw-box-panel.caddyfile`），绝不改主 Caddyfile、不动 `/muse/` 等其他路由；只读 `auth.json` 的三个字段，不读密码/token。
-- **只需手动做一次**：在主 Caddyfile 的域名 site 块里加一行 `import /etc/caddy/lgw-box-panel.caddyfile`，再 reload 一次 Caddy。装面板时若检测到 Caddy，会打印这一步的提示。
-- 看守装不上（没装 Caddy、或 Caddy 在 Docker 里）也不影响面板本身；Caddy 在 Docker 里时，在 `/etc/lgw-box/caddy-watch.conf` 里填 `LGW_CADDY_RELOAD_CMD`（如 `docker exec caddy caddy reload`）。状态查看：`/etc/lgw-box/caddy-watch.sh status`；日志：`/etc/lgw-box/caddy-watch.log`。
-- 卸载面板/彻底卸载时会同时清理看守，片段清空并 reload Caddy 恢复默认；主 Caddyfile 里的 `import` 那行可顺手删掉。
+- 面板支持自定义访问路径（设置页「面板访问路径」）：**设什么路径，直连访问就是什么路径**——设 `/lgw`，就用 `https://服务器IP:端口/lgw/` 打开；设 `/panel` 就是 `https://服务器IP:端口/panel/`。`/lgw-panel/` 不是固定值，只是留空时的默认值；留空 = 跟随当前访问地址（面板自动推导）。
+- 面板只走端口 + 路径直连，不经任何反代、不装任何看守、不改任何反代配置。改路径或改端口后，直接用新地址重新打开面板即可。
 
 **面板安全：**
 
@@ -143,7 +139,6 @@ lgw-box/
 │ ├── 01_env.sh # 环境检测、系统识别、依赖安装、防火墙
 │ ├── 02_singbox.sh # sing-box 核心安装、协议部署、用户管理、订阅、BBR
 │ ├── 03_panel.sh # 面板安装/启停、证书管理、菜单集成
-│ └── 04_caddy_watch.sh # Caddy 反代看守：面板改路径/端口后自动同步 Caddy 路由片段
 ├── panel/
 │ └── server.py # 零依赖 HTTPS 网页管理面板（Python3 标准库）
 ├── documents/

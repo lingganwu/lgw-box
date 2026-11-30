@@ -99,12 +99,8 @@ EOF
         fi
     fi
     msg_ok " ---> lgw-box HTTPS 网页管理面板已启动！(监听端口: TCP ${port})"
-    # Caddy 反代自动跟随（看守，modules/04_caddy_watch.sh）：面板装好后，若检测到
-    # Caddy 在运行，就装好看守；之后面板改 base_path / 端口时 Caddy 路由自动同步，
-    # 不用再手动改 Caddy 配置。装不上也不影响面板本身（函数内已兜底，绝不返回非零）。
-    if declare -F caddy_watch_install >/dev/null 2>&1; then
-        caddy_watch_install || true
-    fi
+    # 面板只走端口 + 路径直连（https://服务器IP:端口/路径），不经任何反代。
+    # （2026-11-30 老板定：不要 Caddy 反代、不装看守、不搞复杂。）
 }
 
 replace_panel_cert_cli() {
@@ -191,10 +187,6 @@ manage_panel_menu() {
             systemctl disable --now lgw-box-panel.service 2>/dev/null || rc-service lgw-box-panel stop 2>/dev/null || true
             rm -f "${PANEL_SVC}" /etc/init.d/lgw-box-panel
             systemctl daemon-reload 2>/dev/null || true
-            # 面板停了就不用再同步路由：同时清理 Caddy 看守（片段清空并 reload 恢复默认）
-            if declare -F caddy_watch_uninstall >/dev/null 2>&1; then
-                caddy_watch_uninstall || true
-            fi
             msg_ok " ---> 面板服务已卸载，sing-box 节点保持完好。"
             ;;
         7) toggle_panel_mode_cli ;;
@@ -363,16 +355,6 @@ update_lgw_box_suite() {
         fi
     fi
     rm -rf "${tmp_d}"
-    # Caddy 看守同步：新模块已拷入，若看守已装（或 Caddy 在运行），同步更新看守脚本并跑一轮。
-    # 注意：运行中的 shell 还是旧模块，先 source 新的 04 模块再调（函数不存在则跳过，
-    # 即首次引入看守的这次更新——此时看守尚未安装，下次装面板时会自动补装）。
-    if [[ -f "${VA_DIR}/modules/04_caddy_watch.sh" ]]; then
-        # shellcheck source=/dev/null
-        source "${VA_DIR}/modules/04_caddy_watch.sh" 2>/dev/null || true
-        if declare -F caddy_watch_install >/dev/null 2>&1; then
-            caddy_watch_install || true
-        fi
-    fi
     # #44b（第 12-2 项）：版本号只在全部重启校验成功后才写（commit sha + 时间）
     printf '%s %s\n' "${new_sha:-unknown}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${VA_DIR}/.version"
     if [[ -n "${old_sha}" && -n "${new_sha}" ]]; then
@@ -393,7 +375,6 @@ uninstall_all_lgw_box() {
     echo "  - 系统调优文件 /etc/sysctl.d/99-lgw-box-singbox.conf"
     echo "  - iptables 端口跳跃规则、ufw/firewalld 放行规则"
     echo "  - ACME 证书工具 ~/.acme.sh 及其定时续期任务"
-    echo "  - Caddy 反代看守（调度/脚本/片段清空，Caddy 路由恢复默认）"
     echo "  - 安装目录 ${VA_DIR} 与命令 /usr/bin/lgw"
     echo ""
     msg_warn "如需保留订阅，请先取消：主菜单 5 → 1 导出订阅并保存好。"
@@ -423,11 +404,6 @@ uninstall_all_lgw_box() {
     rc-service lgw-box-panel stop 2>/dev/null || true
     rm -f /etc/systemd/system/sing-box.service /etc/systemd/system/lgw-box-panel.service /etc/init.d/sing-box /etc/init.d/lgw-box-panel
     systemctl daemon-reload 2>/dev/null || true
-    # Caddy 看守清理（必须在 rm -rf ${VA_DIR} 之前，函数要读配置找片段路径）：
-    # 停调度、删脚本/状态，片段清空并 reload Caddy 恢复默认。
-    if declare -F caddy_watch_uninstall >/dev/null 2>&1; then
-        caddy_watch_uninstall || true
-    fi
     # #9: 4 类残留逐项清理并回显
     # ① sysctl BBR 调优文件
     if [[ -f /etc/sysctl.d/99-lgw-box-singbox.conf ]]; then

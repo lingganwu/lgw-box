@@ -962,9 +962,9 @@ def _valid_base_path(v: str):
 
 
 def set_panel_base_path(value: str) -> tuple[bool, str]:
-    """改面板访问路径（第四批⑦）：只写 auth.json 的 base_path，不动账号密码与端口；
-    改完 touch Caddy 看守标记，主机上的 caddy-watch（systemd path 单元 / 定时器）
-    检测到后自动同步 Caddy 路由；没装看守时仍需手动改 Caddy 配置。"""
+    """改面板访问路径：只写 auth.json 的 base_path，不动账号密码与端口。
+    面板只走端口 + 路径直连（https://服务器IP:端口/路径），不经任何反代
+    （2026-11-30 老板定：不要 Caddy 反代、不装看守、不搞复杂）。"""
     norm = _valid_base_path(value)
     if norm is None:
         return False, "访问路径无效：须以 / 开头、每段仅限字母/数字/点/下划线/连字符，且不能是 /api 或 /sub"
@@ -978,17 +978,9 @@ def set_panel_base_path(value: str) -> tuple[bool, str]:
         os.chmod(AUTH_FILE, 0o600)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
-    # Caddy 看守触发：touch 标记文件即可，看守下轮同步 Caddy 路由；失败不影响本次改动。
-    try:
-        (PANEL_DIR / ".caddy-watch-trigger").touch(exist_ok=True)
-    except Exception:
-        pass
-    _watcher = (AGENT_BASE / "caddy-watch.conf").exists()
     if not norm:
         return True, "已清除自定义访问路径，面板跟随当前访问地址"
-    return True, (f"面板访问路径已改为 {norm}。"
-                  + ("Caddy 看守已安装，路由将自动同步（约 2 分钟内生效），请用新路径访问。"
-                     if _watcher else "请同步改 Caddy 配置里的 location 路径并 reload，再用新路径访问"))
+    return True, f"面板访问路径已改为 {norm}，请用新路径访问。"
 
 
 def set_panel_mode(use_https: bool) -> tuple[bool, str]:
@@ -1248,11 +1240,6 @@ def set_panel_port(port) -> tuple[bool, str]:
         os.chmod(AUTH_FILE, 0o600)
     except Exception as exc:
         return False, f"写入鉴权配置失败：{exc}"
-    # Caddy 看守触发：端口变了，上游地址也要同步；touch 标记让看守下轮更新 Caddy 路由。
-    try:
-        (PANEL_DIR / ".caddy-watch-trigger").touch(exist_ok=True)
-    except Exception:
-        pass
     scheme = "https" if auth.get("use_https", True) else "http"
     # 先同步服务启动命令（无论服务当前是否在运行——服务文件存在就必须跟 auth.json 一致，
     # 否则服务停着时改端口、下次启动仍是旧端口，F25 分叉重现）
@@ -4622,7 +4609,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div id="sub-settings-panel">
   <div class="card">
     <strong style="font-size:15px;">面板端口</strong>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。若面板经 Caddy 反代域名访问，改端口后还需同步改 Caddy 配置里的反代目标端口并 reload，否则域名入口会断掉。</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前端口：<code id="setPortCur">-</code>；改完同时写入配置并重启面板服务，浏览器会自动跳到新端口。端口不能与节点端口、9090（clash_api）冲突。面板只走端口 + 路径直连，不经任何反代。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">新端口</span><input id="setPortIn" placeholder="新端口，如 2012" style="width:160px;"></label>
       <button class="b-pri" data-act="set-port">保存并重启面板</button>
@@ -4630,7 +4617,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   </div>
   <div class="card">
     <strong style="font-size:15px;">面板访问路径（自定义子路径）</strong>
-    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前路径：<code id="setBasePathCur">-</code>；留空 = 跟随当前访问地址（默认，不破坏现有部署）。改完后反代（Caddy）也要同步改路径：若装了 Caddy 看守会自动同步（约 2 分钟内生效）；没装看守时，Caddy 里 location 路径改成新路径并指向面板端口，再 reload，否则域名入口仍走旧路径。</div>
+    <div style="font-size:12px;color:var(--sub);margin:6px 0 12px;">当前路径：<code id="setBasePathCur">-</code>；留空 = 跟随当前访问地址（默认，不破坏现有部署）。改完用新路径重新打开面板（端口 + 路径直连，不经任何反代）。</div>
     <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;">
       <label class="fld"><span class="fld-t">访问路径（留空清除，如 /mypanel）</span><input id="setBasePathIn" placeholder="访问路径，如 /mypanel" style="width:220px;"></label>
       <button class="b-pri" data-act="set-base-path">保存访问路径</button>
@@ -5365,7 +5352,7 @@ async function loadSettings(){
 async function setBasePath(){
   const v=document.getElementById('setBasePathIn').value.trim();
   const show=v||'（清除，跟随当前访问地址）';
-  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。注意：若装了 Caddy 看守，路由会自动同步；没装看守时，改完必须同步改 Caddy 配置里的 location 路径并 reload，否则域名入口仍走旧路径。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
+  if(!confirm('确定把面板访问路径改为 '+show+' 吗？影响：旧访问路径立即失效，须用新路径重新打开面板；节点与订阅不受影响。恢复：改错了直连 http(s)://服务器IP:端口/ 打开面板，在设置页把路径改回或清空。'))return;
   const r=await req('/api/settings/base_path',{method:'POST',body:JSON.stringify({base_path:v})});
   msg(r.message||r.error);
   if(r.ok){
@@ -5376,7 +5363,7 @@ async function setBasePath(){
 async function setPort(){
   const v=document.getElementById('setPortIn').value.trim();
   if(!v)return msg('请先填写新端口');
-  if(!confirm('确定把面板端口改为 '+v+' 吗？影响：面板将重启，旧端口立即失效，浏览器会自动跳到新端口；节点端口不受影响。注意：若面板经 Caddy 反代域名访问（如 pay.lgwu.de/lgw-panel/），改端口后必须同步改 Caddy 配置里的反代目标端口并 reload，否则域名入口会断掉（直连 IP:新端口仍可用）。恢复：万一新端口打不开（被占用或安全组未放行），SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 2 自定义端口部署面板，填回原端口；或直接改 /etc/lgw-box/panel/auth.json 里的 port 再执行 systemctl restart lgw-box-panel。'))return;
+  if(!confirm('确定把面板端口改为 '+v+' 吗？影响：面板将重启，旧端口立即失效，浏览器会自动跳到新端口；节点端口不受影响。恢复：万一新端口打不开（被占用或安全组未放行），SSH 进服务器执行 lgw → 选 1 进面板菜单 → 选 2 自定义端口部署面板，填回原端口；或直接改 /etc/lgw-box/panel/auth.json 里的 port 再执行 systemctl restart lgw-box-panel。'))return;
   const r=await req('/api/settings/port',{method:'POST',body:JSON.stringify({port:v})});
   msg(r.message||r.error);
   if(r.ok&&r.port){
