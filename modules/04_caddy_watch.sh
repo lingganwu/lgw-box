@@ -6,6 +6,10 @@
 # 的配置文件里。面板改路径后 Caddy 不知道，新路径会 404（走到工作池 Java 应用），
 # 旧路径的接口也断（老板 2026-11-30 就因此把面板改坏了）。本看守解决这个问题：
 #   面板改 base_path / 端口 → 看守读 auth.json → 重写 Caddy 面板路由片段 → reload Caddy。
+# 另外，片段里还带一条 Let's Encrypt HTTP-01 挑战路由：面板用 acme.sh webroot
+# 模式签发证书时，挑战文件写到 <安装目录>/acme-webroot；没有这条路由，Caddy
+# 会把 /.well-known/acme-challenge/ 请求 404 掉，签发失败（老板 2026-11-30
+# 在 pay.lgwu.de 上实测撞到）。有这条路由，签发自动通，不用再手动改 Caddy。
 #
 # 设计要点：
 #   - 看守只写自己的片段文件（默认 /etc/caddy/lgw-box-panel.caddyfile），绝不改主
@@ -111,9 +115,10 @@ _cw_valid_base_path() {
 
 # ---- 渲染 Caddy 片段到 $5 ----
 # $1=route_path（已校验，非空） $2=port $3=use_https(true|false)
-# $4=upstream_host $5=outfile $6=snippet_path（只写进注释）
+# $4=upstream_host $5=outfile $6=snippet_path（只写进注释） $7=acme_webroot
+# （面板 acme.sh webroot 模式的挑战文件目录，默认 <安装目录>/acme-webroot）
 _cw_render_snippet() {
-    local route_path="$1" port="$2" use_https="$3" upstream_host="$4" outfile="$5" snippet_path="$6"
+    local route_path="$1" port="$2" use_https="$3" upstream_host="$4" outfile="$5" snippet_path="$6" webroot="${7:-${CW_HOME}/acme-webroot}"
     local upstream
     if [[ "$use_https" == "true" ]]; then
         upstream="https://${upstream_host}:${port}"
@@ -127,6 +132,15 @@ _cw_render_snippet() {
         echo "#     import ${snippet_path}"
         echo "# Then reload Caddy: caddy reload   (or: systemctl reload caddy)"
         echo "# Current panel route: ${route_path}  (upstream ${upstream})"
+        echo ""
+        echo "# Let's Encrypt HTTP-01 challenge: the panel's acme.sh webroot mode writes"
+        echo "# challenge files to ${webroot}; without this route Caddy 404s them and"
+        echo "# certificate issuance fails. Placed first; no overlap with panel routes."
+        echo "@lgw_acme_challenge path /.well-known/acme-challenge/*"
+        echo "handle @lgw_acme_challenge {"
+        echo "    root * ${webroot}"
+        echo "    file_server"
+        echo "}"
         echo ""
         echo "@lgw_panel_base path ${route_path} ${route_path}/*"
         echo "@lgw_panel_api path /api/* /sub/*"
@@ -258,10 +272,12 @@ caddy_watch_sync() {
     # 4) 渲染到临时文件，做内容健全检查（模板 + 已校验路径，防生成坏配置）
     local tmp_snippet
     tmp_snippet="$(mktemp "${CW_HOME}/.caddy-snippet-XXXXXX")" || { _cw_log "创建临时文件失败"; return 1; }
-    _cw_render_snippet "$route_path" "$port" "$use_https" "$upstream_host" "$tmp_snippet" "$snippet"
+    _cw_render_snippet "$route_path" "$port" "$use_https" "$upstream_host" "$tmp_snippet" "$snippet" "${CW_HOME}/acme-webroot"
     if ! grep -qF "path ${route_path} ${route_path}/*" "$tmp_snippet" \
         || ! grep -qF "${upstream_host}:${port}" "$tmp_snippet" \
-        || ! grep -qF "path /api/* /sub/*" "$tmp_snippet"; then
+        || ! grep -qF "path /api/* /sub/*" "$tmp_snippet" \
+        || ! grep -qF "path /.well-known/acme-challenge/*" "$tmp_snippet" \
+        || ! grep -qF "root * ${CW_HOME}/acme-webroot" "$tmp_snippet"; then
         _cw_log "生成的片段内容异常，放弃本次同步（模板检查未通过）"
         rm -f "$tmp_snippet"
         return 1
