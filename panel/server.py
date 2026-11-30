@@ -164,6 +164,8 @@ class ReusableHTTPSServer(ThreadingHTTPServer):
     daemon_threads = True
     request_queue_size = 32
     MAX_CONCURRENT = 20  # 最多同时处理 20 个请求，超出的在 accept 循环排队
+    TLS_HANDSHAKE_TIMEOUT = 10  # 每连接 TLS 握手超时（秒）；超时只关这一个连接
+    tls_context = None  # HTTPS 时由 main() 填入；为 None 则走明文 HTTP
 
     def __init__(self, *args, **kwargs):
         self._sem = threading.Semaphore(self.MAX_CONCURRENT)
@@ -180,6 +182,23 @@ class ReusableHTTPSServer(ThreadingHTTPServer):
 
     def process_request_thread(self, request, client_address):
         try:
+            # TLS 握手在这里做（每连接自己的线程），不在 accept 循环里做：
+            # 监听 socket 保持明文 TCP，accept() 只接连接不握手；一个只连 TCP
+            # 不握手的半开连接（扫描器）最多堵住它自己的线程 10 秒（握手超时），
+            # 不会堵住整个面板（2026-11-30 D4 实测：半开连接堵住 accept 致面板挂死）。
+            # 握手失败直接关连接，不进 handler；信号量由外层 finally 释放。
+            ctx = getattr(self, "tls_context", None)
+            if ctx is not None:
+                try:
+                    request.settimeout(self.TLS_HANDSHAKE_TIMEOUT)
+                    request = ctx.wrap_socket(request, server_side=True)
+                    request.settimeout(None)
+                except Exception:
+                    try:
+                        request.close()
+                    except Exception:
+                        pass
+                    return
             super().process_request_thread(request, client_address)
         finally:
             self._sem.release()
@@ -6171,7 +6190,11 @@ def main():
         ACTIVE_SSL_CTX.minimum_version = ssl.TLSVersion.TLSv1_2
         ACTIVE_SSL_CTX.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
         httpd = ReusableHTTPSServer(("0.0.0.0", port), Handler)
-        httpd.socket = ACTIVE_SSL_CTX.wrap_socket(httpd.socket, server_side=True)
+        # 不再包监听 socket：包监听 socket 时握手发生在主线程 accept() 里，
+        # 一个没完成握手的半开连接就能堵住整个面板（2026-11-30 D4 实测）。
+        # 监听 socket 保持明文 TCP，TLS 握手改在每连接自己的线程里做
+        # （ReusableHTTPSServer.process_request_thread，10 秒握手超时）。
+        httpd.tls_context = ACTIVE_SSL_CTX
         print(f"[lgw-box Panel] HTTPS listening on 0.0.0.0:{port}")
     else:
         # HTTP 明文模式只监听本机（#72）：密码明文传输，公网暴露等于送口令；远程访问请用 SSH 隧道或切回 HTTPS
