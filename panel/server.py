@@ -4,7 +4,7 @@
 lgw-box Lightweight HTTPS Web Panel for sing-box
 - Zero third-party dependencies (Python 3 Standard Library only)
 - PBKDF2-HMAC-SHA256 auth + HttpOnly/Secure signed cookies + CSRF & brute-force protection
-- Zero-downtime SSL certificate hot-reload (Upload file / Paste PEM / Server file path)
+- SSL certificate replacement (Upload file / Paste PEM / Server file path; applies by restarting the panel process — hot-reloading the live SSLContext deadlocks the accept loop, so it is never done)
 - Built-in Novice Guide (Protocol recommendations & Domain vs. No-Domain advice)
 - Full read/write compatibility with CLI (`lgw`) fragment configs
 """
@@ -402,9 +402,10 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
     mode = payload.get("mode", "path")
     if mode == "reset_self":
         generate_self_signed_cert()
-        if ACTIVE_SSL_CTX is not None:
-            ACTIVE_SSL_CTX.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
-        return True, "已恢复为内置 10 年期 ECDSA 自签名加密证书！（仅对网页面板生效，节点配置未动）"
+        # 不再热加载：对正在服务的 SSLContext 调 load_cert_chain 会卡死 accept
+        # 循环（2026-11-30 老板实测）。改走重启，启动时重新读证书。
+        _restart_panel_after_cert()
+        return True, "已恢复为内置 10 年期 ECDSA 自签名加密证书！面板正在重启（约几秒），请稍候刷新页面重新打开。（仅对网页面板生效，节点配置未动）"
 
     with tempfile.TemporaryDirectory() as tmpd:
         tc = Path(tmpd) / "check.crt"
@@ -446,13 +447,15 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
         os.chmod(KEY_FILE, 0o600)
         CERT_META_FILE.write_text(json.dumps({"mode": mode, "source": label}, ensure_ascii=False), encoding="utf-8")
 
-    if ACTIVE_SSL_CTX is not None:
-        ACTIVE_SSL_CTX.load_cert_chain(certfile=str(CERT_FILE), keyfile=str(KEY_FILE))
-    msg = "证书与私钥配对校验通过，已热加载生效！通过对应域名访问即可生效（受信任的域名证书显示绿锁，自签证书仍会提示不受信任）。（仅对网页面板生效，节点配置未动；如需同步到节点，请勾选“同时应用到以下节点”）"
+    # 不再热加载：对正在服务的 SSLContext 调 load_cert_chain 会卡死 accept
+    # 循环（2026-11-30 老板实测：进程活着、端口监听、无报错，就是不接新连接）。
+    # 证书文件已落盘，节点同步先做完，再重启面板，启动时重新读新证书。
+    msg = "证书与私钥配对校验通过，已应用！面板正在重启（约几秒），请稍候刷新页面重新打开（受信任的域名证书显示绿锁，自签证书仍会提示不受信任）。（仅对网页面板生效，节点配置未动；如需同步到节点，请勾选“同时应用到以下节点”）"
     apply_nodes = payload.get("apply_nodes") or []
     if apply_nodes:
         node_msg = _apply_cert_to_nodes(apply_nodes, cert_src, key_src)
         msg = msg + "\n" + node_msg
+    _restart_panel_after_cert()
     return True, msg
 
 
@@ -669,6 +672,45 @@ def _port80_occupied() -> bool:
 
 _CERT_ISSUE_JOBS: dict = {}
 _CERT_ISSUE_LOCK = threading.Lock()
+CERT_ISSUE_JOBS_FILE = PANEL_DIR / "cert_issue_jobs.json"
+
+
+def _save_cert_issue_jobs() -> None:
+    """把已完结（done/failed）的签发任务持久化到磁盘：换证书后面板会重启，
+    内存里的任务会丢，前端轮询会 404 误报失败。只存完结任务（running 的任务
+    重启即死，不存），最多留最近 20 条。注意：调用时不要已持有
+    _CERT_ISSUE_LOCK（本函数内部会加锁）。"""
+    try:
+        with _CERT_ISSUE_LOCK:
+            done = {k: v for k, v in _CERT_ISSUE_JOBS.items() if v.get("status") in ("done", "failed")}
+            snapshot = dict(list(done.items())[-20:])
+        if not snapshot:
+            return
+        PANEL_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = CERT_ISSUE_JOBS_FILE.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, CERT_ISSUE_JOBS_FILE)
+        os.chmod(CERT_ISSUE_JOBS_FILE, 0o600)
+    except Exception:
+        pass
+
+
+def _load_cert_issue_jobs() -> None:
+    """启动时恢复已完结的签发任务（供重启后前端轮询查到 done）。"""
+    try:
+        if not CERT_ISSUE_JOBS_FILE.is_file():
+            return
+        data = json.loads(CERT_ISSUE_JOBS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            with _CERT_ISSUE_LOCK:
+                for k, v in data.items():
+                    if isinstance(v, dict) and v.get("status") in ("done", "failed"):
+                        _CERT_ISSUE_JOBS[k] = v
+    except Exception:
+        pass
+
+
+_load_cert_issue_jobs()
 
 
 def _valid_issue_email(email: str) -> bool:
@@ -894,7 +936,7 @@ def _cert_issue_install(job_id: str, domain: str, apply_nodes: list, acme: str) 
         _cert_issue_fail(job_id, "安装失败", "新证书校验未通过；现有面板证书未动",
                          info_c.get("error", ""))
         return
-    # 应用到面板（复用现有逻辑：配对校验 + 热加载 + 可选同步到节点）
+    # 应用到面板（复用现有逻辑：配对校验 + 应用 + 可选同步到节点；应用后重启面板，不热加载）
     _cert_issue_step(job_id, "应用到面板", "正在把新证书应用到面板…")
     with _CONFIG_LOCK:
         ok, msg = verify_and_apply_cert({"mode": "path", "cert_path": str(crt_p),
@@ -909,6 +951,9 @@ def _cert_issue_install(job_id: str, domain: str, apply_nodes: list, acme: str) 
             job.update({"status": "done", "step": "完成",
                         "message": f"已申请并应用：{domain}（到期 {info_c.get('expires', '-')}）",
                         "detail": msg, "expires": info_c.get("expires")})
+    # verify_and_apply_cert 已排好面板重启：先把 done 落盘，重启后前端轮询
+    # 才能查到 done（否则内存任务丢失，轮询 404 误报失败）。
+    _save_cert_issue_jobs()
     audit_log("cert-issue", f"域名 {domain} 自动签发并应用成功", "")
 
 
@@ -1255,6 +1300,73 @@ def _restart_panel_service():
             except Exception:
                 pass
     threading.Thread(target=_run, daemon=True).start()
+
+
+def _restart_panel_after_cert() -> None:
+    """换证书后重启面板进程（2026-11-30，老板实测定位：热加载是 bug）。
+
+    之前 verify_and_apply_cert 换完证书直接调 ACTIVE_SSL_CTX.load_cert_chain()，
+    想“零停机热加载”。Python 的 ssl 模块不支持这么干：面板自己的当前连接正
+    用着同一个上下文，握手进行中改证书等于动了底层状态，accept 循环直接卡死
+    ——进程活着、端口监听、日志无报错，就是不接新连接；重启面板后立刻恢复。
+    所以换证书后必须重启进程，启动时重新建 SSLContext 读新证书文件。
+
+    服务方式走 systemctl（OpenRC 兜底）；非服务方式（直接 python3 server.py
+    启动）走 os.execv 原地重执行自身（同 PID，启动参数不变，init 相关参数会
+    剥掉，避免重跑 init 改写 auth.json）。后台线程等 0.8s 再动手，让本次
+    HTTP 响应先发出去。
+    安全阀：只有本进程就是面板服务本身（argv[0] 是 server.py）才重启；
+    测试/CLI 直接调 verify_and_apply_cert 时不触发，避免把调用者进程重执行成面板。"""
+    if os.path.basename(sys.argv[0]) != "server.py":
+        return
+    def _run():
+        time.sleep(0.8)
+        if _panel_service_active():
+            try:
+                subprocess.run(["systemctl", "restart", "lgw-box-panel.service"],
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            except Exception:
+                try:
+                    subprocess.run(["rc-service", "lgw-box-panel", "restart"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+                except Exception:
+                    pass
+            # systemctl/rc-service 若已把旧进程停掉，上面那行不会返回；能执行到
+            # 这里说明服务重启没动到本进程，继续走 execv 兜底，保证一定重启。
+        try:
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
+        argv = _strip_init_args(sys.argv)
+        try:
+            # 带 -u 重执行：解释器参数不进 sys.argv，不加的话重启后的进程是块缓冲，
+            # 日志要攒满才落盘（排障时看不到实时日志）。
+            os.execv(sys.executable, [sys.executable, "-u", os.path.abspath(argv[0]), *argv[1:]])
+        except Exception:
+            pass
+    threading.Thread(target=_run, daemon=True).start()
+
+
+def _strip_init_args(argv: list) -> list:
+    """去掉重启时不能重跑的 init 参数：--init-only（重跑会直接退出不服务）、
+    --init-user/--init-pass（重跑会改写 auth.json、轮换 secret_key 踢掉所有会话）、
+    --init-pass-stdin。只剥参数本身，其余启动参数（--port/--http/--https）原样保留。"""
+    skip_next = False
+    out = []
+    for a in argv:
+        if skip_next:
+            skip_next = False
+            continue
+        if a in ("--init-user", "--init-pass"):
+            skip_next = True
+            continue
+        if a.startswith("--init-user=") or a.startswith("--init-pass="):
+            continue
+        if a in ("--init-pass-stdin", "--init-only"):
+            continue
+        out.append(a)
+    return out or argv
 
 
 def _rewrite_service_port(port: int) -> str:
@@ -4569,7 +4681,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
   <div class="page hidden" id="page-cert">
   <div class="card">
     <details>
-      <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 热加载生效）</summary>
+      <summary>面板 SSL 证书设置（上传 / 替换自定义证书路径 · 应用后重启面板生效）</summary>
       <div style="margin-top:12px;font-size:13px;color:var(--sub);background:#0f172a;padding:10px 14px;border-radius:8px;border:1px solid var(--border);">
         当前生效证书：<strong style="color:var(--text);" id="cSource">-</strong> | 主体：<code id="cSubj">-</code> | 到期：<code id="cExp">-</code>
       </div>
@@ -4834,7 +4946,7 @@ async function applyCertPath(){
   // 第六批⑧：换证书是高风险操作，加确认框（影响对象、断连影响、回退方法）
   const _nodes=selectedCertNodes();
   const _nodeNote=_nodes.length?('并应用到节点 ['+_nodes.join('、')+']，这些节点的 TLS 证书也会更换，客户端需重新导入；'):'（未勾选应用到节点，只换面板证书）；';
-  if(!confirm('确定用服务器上的证书文件替换面板证书吗？影响：面板证书立即热加载生效，浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
+  if(!confirm('确定用服务器上的证书文件替换面板证书吗？影响：面板证书应用后将重启面板进程（约几秒），浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
   const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'path',cert_path,key_path,apply_nodes:_nodes})});
   msg(r.message||r.error);
   if(r.ok)refresh();
@@ -4846,7 +4958,7 @@ async function applyCertPem(){
   // 第六批⑧：换证书是高风险操作，加确认框（影响对象、断连影响、回退方法）
   const _nodes=selectedCertNodes();
   const _nodeNote=_nodes.length?('并应用到节点 ['+_nodes.join('、')+']，这些节点的 TLS 证书也会更换，客户端需重新导入；'):'（未勾选应用到节点，只换面板证书）；';
-  if(!confirm('确定用粘贴/上传的证书替换面板证书吗？影响：面板证书立即热加载生效，浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
+  if(!confirm('确定用粘贴/上传的证书替换面板证书吗？影响：面板证书应用后将重启面板进程（约几秒），浏览器需重新建立连接；'+_nodeNote+'恢复：换错了点“恢复默认自签证书”可恢复内置自签证书，或重新上传正确的域名证书。'))return;
   const r=await req('/api/cert/update',{method:'POST',body:JSON.stringify({mode:'pem',cert_pem,key_pem,apply_nodes:_nodes})});
   msg(r.message||r.error);
   if(r.ok){document.getElementById('certPemIn').value='';document.getElementById('keyPemIn').value='';refresh();}
@@ -4877,7 +4989,9 @@ async function issueCert(){
       await new Promise(res=>setTimeout(res,2000));
       let s;
       try{s=await req('/api/cert/issue/status?job_id='+encodeURIComponent(jobId));}
-      catch(e){st.textContent='轮询状态失败（网络错误），请稍后刷新页面查看证书是否已更换';btn.disabled=false;return;}
+      // 面板换证书后会重启（约几秒）：轮询正好撞上重启窗口会网络报错，
+      // 别直接判失败，继续等下一轮（6 分钟上限内），重启后任务已落盘，能查到 done。
+      catch(e){st.textContent='面板正在重启，正在等待恢复…';continue;}
       if(!s.ok){st.textContent=s.error||'查询任务失败';btn.disabled=false;return;}
       st.textContent='['+s.step+'] '+s.message;
       if(s.status==='done'){msg(s.message);if(s.detail)msg(s.detail);st.textContent='✅ '+s.message;btn.disabled=false;refresh();return;}
@@ -5008,7 +5122,7 @@ async function refresh(){
       document.getElementById('cSubj').textContent=d.cert.subject;
       document.getElementById('cExp').textContent=d.cert.expires;
       // 第四批①：写清当前是自签证书还是域名证书、各自含义（自签：浏览器提示不受信任；
-      // 域名证书：受信任，显示绿锁）。certKind 是新增说明行，不动原有的“热加载生效”文案。
+      // 域名证书：受信任，显示绿锁）。certKind 是新增说明行。
       const ck=document.getElementById('certKind');
       if(ck){ck.textContent=d.cert.is_self_signed?'当前是内置自签名证书：浏览器会提示证书不受信任（点「高级 → 继续前往」即可），仅本机/局域网访问可用；对外提供节点服务请上传受信任的域名证书。':'当前是受信任的域名证书：浏览器显示绿锁；请留意到期时间，及时续期，过期后节点握手会失败。';}
       // 证书剩余少于 15 天红色横幅（#43）
