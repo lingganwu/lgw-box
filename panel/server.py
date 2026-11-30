@@ -3368,32 +3368,19 @@ def _valid_pub_origin(pub: str) -> str:
 
 
 def get_panel_version() -> str:
-    """面板版本（T20261130-024）：优先读 AGENT_BASE/VERSION 语义版本（如 1.0.0），
-    再拼 AGENT_BASE/.version 的 commit sha 前 7 位；VERSION 缺失时退回 sha，
-    两者都没有显示“未知”。与 install.sh 菜单版本显示同一规则。"""
-    ver = ""
+    """面板版本：只显示 AGENT_BASE/VERSION 里的语义版本（如 1.1.0），
+    不拼 commit sha（老板要求：括号里的 sha 不用显示，06 自己知道就行）。
+    VERSION 缺失时显示“未知”。"""
     try:
         vf = AGENT_BASE / "VERSION"
         if vf.is_file():
-            ver = vf.read_text(encoding="utf-8").splitlines()[0].strip() if vf.read_text(encoding="utf-8").splitlines() else ""
-            ver = ver.strip()
+            lines = vf.read_text(encoding="utf-8").splitlines()
+            if lines:
+                ver = lines[0].strip()
+                if ver:
+                    return ver
     except Exception:
-        ver = ""
-    sha = ""
-    try:
-        sf = AGENT_BASE / ".version"
-        if sf.is_file():
-            parts = sf.read_text(encoding="utf-8").split()
-            if parts:
-                sha = parts[0][:7]
-    except Exception:
-        sha = ""
-    if ver and sha:
-        return f"{ver} ({sha})"
-    if ver:
-        return ver
-    if sha:
-        return sha
+        pass
     return "未知"
 
 
