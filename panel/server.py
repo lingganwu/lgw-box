@@ -51,7 +51,7 @@ KEY_FILE = PANEL_DIR / "key.pem"
 CERT_META_FILE = PANEL_DIR / "cert_meta.json"
 
 SESSION_TTL = 86400
-LOGIN_WINDOW = 300
+LOGIN_WINDOW = 900  # Poke 评审（T20261129-033 续）：登录锁定由 5 分钟延长到 15 分钟
 LOGIN_MAX_RETRY = 5
 USER_NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 
@@ -2886,6 +2886,8 @@ th{color:var(--sub);font-weight:500;}
 code{background:#0f172a;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;}
 details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 .hidden{display:none!important;}
+@keyframes spin{to{transform:rotate(360deg);}}
+.spin{width:28px;height:28px;margin:0 auto 12px;border:3px solid var(--border);border-top-color:var(--pri);border-radius:50%;animation:spin .8s linear infinite;}
 #loginBox{max-width:390px;margin:95px auto;}
 .toast{position:fixed;right:20px;bottom:20px;background:#0284c7;color:#fff;padding:11px 16px;border-radius:8px;font-size:13px;z-index:99;max-width:430px;box-shadow:0 8px 24px rgba(0,0,0,.4);}
 /* 多级菜单（T20261129-033 P1）：左侧导航 + 内容区，8 个一级页面 */
@@ -2905,6 +2907,7 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 </style>
 </head>
 <body>
+<div id="loadingBox" style="max-width:390px;margin:95px auto;text-align:center;color:var(--sub);font-size:14px;"><div class="spin"></div>正在加载…</div>
 <div id="loginBox" class="card hidden">
   <h2 style="font-size:18px;margin-bottom:6px;">lgw-box · 节点管理台登录</h2>
   <p style="font-size:12px;color:var(--sub);margin-bottom:14px;">SSH 终端输入 <code>lgw</code> 选择 1 → 3 可随时重置密码</p>
@@ -3212,18 +3215,21 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
 
 <script>
 let allUris=[];
+// 反代子路径加固（T20261129-033 续 / Poke 评审 §1）：面板可能挂在子路径（如 /lgw-panel/）下，
+// API 须走与页面同基路径的前缀；直接访问（/ 或 /index.html）时 BASE_PATH 为空，行为不变。
+const BASE_PATH=(()=>{let p=location.pathname;if(p.endsWith('/index.html'))p=p.slice(0,-'/index.html'.length);if(p.endsWith('/'))p=p.slice(0,-1);return p;})();
 function msg(t){const el=document.getElementById('toast');el.textContent=t;el.classList.remove('hidden');clearTimeout(window._tm);window._tm=setTimeout(()=>el.classList.add('hidden'),3600);}
 function esc(s){return String(s??'').replace(/[&<>"']/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[m]));}
 async function req(url,opt={}){
   const hdrs=Object.assign({'Content-Type':'application/json','X-Requested-With':'LgwBoxPanel'},opt.headers||{});
-  const r=await fetch(url,Object.assign({},opt,{headers:hdrs}));
+  const r=await fetch(BASE_PATH+url,Object.assign({},opt,{headers:hdrs}));
   if(r.status===401){document.getElementById('mainBox').classList.add('hidden');document.getElementById('loginBox').classList.remove('hidden');throw new Error('401');}
   return r.json();
 }
 async function login(){
   const username=document.getElementById('uIn').value.trim();
   const password=document.getElementById('pIn').value;
-  const r=await fetch('/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'LgwBoxPanel'},body:JSON.stringify({username,password})});
+  const r=await fetch(BASE_PATH+'/api/login',{method:'POST',headers:{'Content-Type':'application/json','X-Requested-With':'LgwBoxPanel'},body:JSON.stringify({username,password})});
   const d=await r.json();
   if(r.ok&&d.ok){document.getElementById('lErr').textContent='';refresh();}
   else{document.getElementById('lErr').textContent=d.error||'登录失败';}
@@ -3306,6 +3312,7 @@ async function delNode(file,tag){
 async function refresh(){
   try{
     const d=await req('/api/dashboard');
+    document.getElementById('loadingBox').classList.add('hidden');
     document.getElementById('loginBox').classList.add('hidden');
     document.getElementById('mainBox').classList.remove('hidden');
     const s=d.status;
@@ -3406,6 +3413,8 @@ async function refresh(){
   }catch(e){
     // 兜底（T20261129-032 空白页）：dashboard 请求失败时也显示登录框，绝不能两个框都藏着。
     // 401 时 req() 已显示过登录框，这里重复设置无害；网络故障/500/非 JSON 时靠这里兜底。
+    // 加载提示同样要藏起来，否则登录框和“正在加载…”会同时出现。
+    document.getElementById('loadingBox').classList.add('hidden');
     document.getElementById('mainBox').classList.add('hidden');
     document.getElementById('loginBox').classList.remove('hidden');
     msg('面板加载失败，请刷新重试（'+(e.message||'网络异常')+'）');
@@ -3485,7 +3494,7 @@ async function renderSub(d){
     {key:'mihomo',label:'Mihomo / Clash YAML（Clash / Mihomo 客户端导入）'},
   ];
   box.innerHTML=defs.map(df=>{
-    const url=origin+d.subscription.urls[df.key];
+    const url=origin+BASE_PATH+d.subscription.urls[df.key];
     return `<div style="margin-bottom:14px;">
       <div style="font-size:13px;margin-bottom:6px;">${esc(df.label)}</div>
       <div style="display:flex;gap:8px;align-items:flex-start;flex-wrap:wrap;">
@@ -3769,7 +3778,26 @@ class Handler(BaseHTTPRequestHandler):
         m = ck.get("lgw_box_token")
         return bool(m and verify_session(m.value, load_auth()["secret_key"]))
 
+    def _norm_path(self):
+        # 反代子路径加固（T20261129-033 续 / Poke 评审 §1）：反代不剥前缀时，
+        # /lgw-panel/api/...、/lgw-panel/sub/...、/lgw-panel/ 也要能工作（纵深防御）。
+        # query 保留。注意 /sub/ 本身（空 token）必须保留，由订阅处理返回 404，
+        # 不能当成页面根路径；只有不含 /api/、/sub/ 的路径才按页面根路径折叠。
+        parts = urllib.parse.urlsplit(self.path)
+        p = parts.path
+        for marker in ("/api/", "/sub/"):
+            i = p.find(marker)
+            if i >= 0:
+                if i > 0:
+                    p = p[i:]
+                break
+        else:
+            if p == "/" or p.endswith("/") or p.endswith("/index.html"):
+                p = "/"
+        self.path = urllib.parse.urlunsplit(("", "", p, parts.query, ""))
+
     def do_GET(self):
+        self._norm_path()
         if self.path == "/" or self.path.startswith("/index.html"):
             raw = HTML_PAGE.encode("utf-8")
             self.send_response(200)
@@ -3827,6 +3855,7 @@ class Handler(BaseHTTPRequestHandler):
         self.reply_json(404, {"ok": False, "error": "Not Found"})
 
     def do_POST(self):
+        self._norm_path()
         if self.headers.get("X-Requested-With") != "LgwBoxPanel":
             return self.reply_json(403, {"ok": False, "error": "Forbidden CSRF check"})
 
@@ -3844,7 +3873,7 @@ class Handler(BaseHTTPRequestHandler):
                 limited = len(hist) >= LOGIN_MAX_RETRY
             if limited:
                 audit_log("login-blocked-ip", "单 IP 登录限流", ip)
-                return self.reply_json(429, {"ok": False, "error": "登录尝试过多，请 5 分钟后再试"})
+                return self.reply_json(429, {"ok": False, "error": "登录尝试过多，请 15 分钟后再试"})
 
             b = self.body_json()
             auth = load_auth()
