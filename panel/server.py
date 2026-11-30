@@ -3737,6 +3737,8 @@ button:hover{opacity:.86;}
 .b-sec{background:#334155;color:var(--text);}
 .b-del{background:var(--err);color:#fff;}
 table{width:100%;border-collapse:collapse;margin-top:12px;font-size:13px;}
+.table-wrap{overflow-x:auto;-webkit-overflow-scrolling:touch;}
+.table-wrap table{min-width:560px;}
 th,td{padding:10px 8px;border-bottom:1px solid var(--border);text-align:left;}
 th{color:var(--sub);font-weight:500;}
 code{background:#0f172a;padding:3px 6px;border-radius:4px;font-size:12px;word-break:break-all;}
@@ -4431,10 +4433,10 @@ async function refresh(){
             <button class="b-sec" style="color:var(--err);" data-act="del-node" data-file="${esc(ib.file)}" data-tag="${esc(ib.tag)}">删除此协议节点</button>
           </div>
         </div>
-        <table>
+        <div class="table-wrap"><table>
           <thead><tr><th>用户名称</th><th>UUID / 密码</th><th style="width:220px;">操作</th></tr></thead>
           <tbody>${rows}</tbody>
-        </table>`;
+        </table></div>`;
       box.appendChild(el);
     });
   }catch(e){
