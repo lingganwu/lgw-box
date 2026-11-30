@@ -462,13 +462,18 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
 _DOMAIN_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,}$")
 
 
-def _valid_issue_domain(domain: str) -> tuple[bool, str]:
-    """校验待签发域名：单域名 HTTP-01。返回 (ok, 错误信息)。"""
+def _valid_issue_domain(domain: str, allow_wildcard: bool = False) -> tuple[bool, str]:
+    """校验待签发域名。allow_wildcard=True 时允许 *.example.com（仅 DNS-01 可用）。
+    返回 (ok, 错误信息)。"""
     d = (domain or "").strip().lower()
     if not d:
         return False, "域名不能为空"
     if "*" in d:
-        return False, "通配符证书（*.example.com）不能走 HTTP-01 验证，需 DNS-01：请用终端 lgw 菜单 → 申请自有域名证书 → 选 Cloudflare DNS API 验证，并准备好 Cloudflare API Token（需 Zone:DNS:Edit 权限）"
+        if not allow_wildcard:
+            return False, "通配符证书（*.example.com）不能走 HTTP-01 验证，需 DNS-01：填入 Cloudflare API Token（需 Zone:DNS:Edit 权限）后重试"
+        if not d.startswith("*.") or d.count("*") != 1:
+            return False, "通配符域名格式不正确（如 *.example.com）"
+        d = d[2:]
     try:
         ipaddress.ip_address(d)
         return False, "不能为域名证书申请 IP 地址，请输入域名"
@@ -646,11 +651,28 @@ _CERT_ISSUE_JOBS: dict = {}
 _CERT_ISSUE_LOCK = threading.Lock()
 
 
-def start_cert_issue(domain: str, apply_nodes: list) -> tuple[bool, str]:
-    """启动一次证书自动签发（后台线程跑，立即返回 job_id）。已有任务进行中时拒绝。"""
-    ok, err = _valid_issue_domain(domain)
+def _valid_issue_email(email: str) -> bool:
+    """校验 Let's Encrypt 注册邮箱：简单格式检查（须含 @ 且 @ 后有域名点）。"""
+    e = (email or "").strip()
+    if not e or len(e) > 254 or " " in e:
+        return False
+    if e.count("@") != 1:
+        return False
+    _local, _dom = e.split("@")
+    return bool(_local) and "." in _dom and not _dom.startswith(".") and not _dom.endswith(".")
+
+
+def start_cert_issue(domain: str, apply_nodes: list, cf_token: str = "", email: str = "") -> tuple[bool, str]:
+    """启动一次证书自动签发（后台线程跑，立即返回 job_id）。已有任务进行中时拒绝。
+    cf_token 非空时走 Cloudflare DNS-01（支持通配符、无需开 80 端口）；
+    email 非空时用作 Let's Encrypt 注册邮箱，留空则用随机邮箱。"""
+    cf_token = (cf_token or "").strip()
+    email = (email or "").strip()
+    ok, err = _valid_issue_domain(domain, allow_wildcard=bool(cf_token))
     if not ok:
         return False, err
+    if email and not _valid_issue_email(email):
+        return False, "注册邮箱格式不正确（如 you@example.com）"
     d = domain.strip().lower()
     with _CERT_ISSUE_LOCK:
         for job in _CERT_ISSUE_JOBS.values():
@@ -660,7 +682,7 @@ def start_cert_issue(domain: str, apply_nodes: list) -> tuple[bool, str]:
         _CERT_ISSUE_JOBS[job_id] = {"job_id": job_id, "status": "running", "domain": d,
                                      "step": "准备", "message": "正在准备签发…", "detail": "",
                                      "expires": None, "created_at": time.time()}
-    t = threading.Thread(target=_run_cert_issue, args=(job_id, d, list(apply_nodes or [])), daemon=True)
+    t = threading.Thread(target=_run_cert_issue, args=(job_id, d, list(apply_nodes or []), cf_token, email), daemon=True)
     t.start()
     return True, job_id
 
@@ -685,8 +707,12 @@ def _cert_issue_step(job_id: str, step: str, message: str) -> None:
             job.update({"step": step, "message": message})
 
 
-def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
-    """后台签发流程：acme.sh 检查 → DNS 指向 → 80 端口 → --issue → --installcert → 应用到面板。
+def _run_cert_issue(job_id: str, domain: str, apply_nodes: list, cf_token: str = "", email: str = "") -> None:
+    """后台签发流程：acme.sh 检查 →（DNS-01 时跳过 DNS 解析与 80 端口检查）→ --issue → --installcert → 应用到面板。
+    cf_token 非空时走 Cloudflare DNS-01（acme.sh --dns dns_cf，支持通配符、无需开 80 端口，
+    Token 经环境变量传给 acme.sh，acme.sh 自行存入配置供续期用，面板不另存 Token）；
+    否则走 HTTP-01（80 空闲 standalone、被占 webroot）。
+    email 非空时用作 --accountemail，留空则用随机邮箱 lgw-<16 位随机十六进制>@<domain>。
     任何一步失败都不动现有证书（面板证书只在最后一步校验通过后才替换）。"""
     try:
         # ① acme.sh
@@ -698,7 +724,49 @@ def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
                              "安装方法（二选一）：① 终端执行 lgw 菜单 → 申请自有域名证书（会自动装 acme.sh）；"
                              "② 终端执行 curl -fsSL https://get.acme.sh | sh 。装好后再点一次自动申请。")
             return
-        # ② DNS 是否指到本机
+        tls_dir = AGENT_BASE / "tls"
+        tls_dir.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        env["HOME"] = str(Path.home())
+        # 注册邮箱：填了就用填的；没填用随机（2026-11-30 定：别的地方一键申请都随机写邮箱，
+        # 避免 acme.sh 存的旧邮箱带通配符域名被 Let's Encrypt 拒 invalidContact）。
+        # domain 入口已过 _valid_issue_domain 校验（DNS-01 时 base 部分不含 *），拼出的邮箱一定合法。
+        _mail_domain = domain[2:] if domain.startswith("*.") else domain
+        _acme_mail = email if email else f"lgw-{secrets.token_hex(8)}@{_mail_domain}"
+        if cf_token:
+            # DNS-01：不查 DNS 解析（通配符域名本身不解析到 IP）、不查 80 端口，
+            # 只凭 Cloudflare Token 做 TXT 验证。
+            _cert_issue_step(job_id, "签发中（DNS-01）",
+                             "正在用 Cloudflare DNS API 验证并签发（约数十秒）…")
+            env["CF_Token"] = cf_token
+            issue_cmd = [acme, "--issue", "--dns", "dns_cf", "-d", domain, "-k", "ec-256",
+                         "--server", "letsencrypt", "--accountemail", _acme_mail]
+            try:
+                r = subprocess.run(issue_cmd, capture_output=True, text=True, timeout=300, env=env)
+            except subprocess.TimeoutExpired:
+                _cert_issue_fail(job_id, "签发超时",
+                                 "acme.sh 签发超过 5 分钟未返回，已终止；现有证书未动",
+                                 "可能原因：Let's Encrypt 连接慢、Cloudflare API 超时。请检查 Token 权限（需 Zone:DNS:Edit）后再试。")
+                return
+            if r.returncode != 0:
+                tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-12:]
+                joined = "\n".join(tail)
+                hint = ""
+                if "invalidContact" in joined or "Wildcard domain names" in joined:
+                    hint = ("可能原因：Let's Encrypt 注册邮箱无效。\n"
+                            "修复：换一个注册邮箱，或留空用随机邮箱，再点一次申请。现有证书未动。")
+                elif "too many certificates" in joined or "rateLimited" in joined:
+                    hint = "可能原因：该域名近期签发次数超限（Let's Encrypt 限流），请稍后再试。"
+                elif "Could not get" in joined or "Invalid domain" in joined or "DNS" in joined:
+                    hint = "可能原因：Cloudflare Token 权限不足（需 Zone:DNS:Edit）、或域名不在该 Cloudflare 账号下、或域名未托管在 Cloudflare。"
+                _cert_issue_fail(job_id, "签发失败",
+                                 "acme.sh 签发失败；现有证书未动" + (f"（{hint.splitlines()[0]}）" if hint else ""),
+                                 (hint + "\n" if hint else "") + "acme.sh 输出（末尾）：\n" + "\n".join(tail))
+                return
+            # DNS-01 成功：跳过 HTTP-01 的 ②③④，直接走到 ⑤⑥ 安装证书并应用
+            _cert_issue_install(job_id, domain, apply_nodes, acme)
+            return
+        # ② DNS 是否指到本机（仅 HTTP-01）
         _cert_issue_step(job_id, "检查域名解析", f"正在确认 {domain} 是否解析到本机…")
         try:
             resolved = socket.gethostbyname(domain)
@@ -716,17 +784,10 @@ def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
         # ③ 80 端口：空闲走 standalone，被占走 webroot
         _cert_issue_step(job_id, "检查 80 端口", "正在检查 80 端口是否空闲…")
         occupied = _port80_occupied()
-        tls_dir = AGENT_BASE / "tls"
-        tls_dir.mkdir(parents=True, exist_ok=True)
         webroot = AGENT_BASE / "acme-webroot"
-        env = dict(os.environ)
-        env["HOME"] = str(Path.home())
-        # 2026-11-30：显式带随机注册邮箱 --accountemail lgw-<16 位随机十六进制>@<domain>；
-        # 不带时 acme.sh 用 account.conf 里存的旧邮箱注册账号，服务器上那个可能是
-        # 装 acme.sh 时用通配符域名拼出来的 admin@*.xxx，Let's Encrypt 直接拒
-        # invalidContact（400）。随机部分用 secrets.token_hex(8) 真随机；
-        # domain 入口已过 _valid_issue_domain 校验（不含 *），拼出的邮箱一定合法。
-        _acme_mail = f"lgw-{secrets.token_hex(8)}@{domain}"
+        # 2026-11-30：显式带注册邮箱 --accountemail；不带时 acme.sh 用 account.conf 里存的
+        # 旧邮箱注册账号，服务器上那个可能是装 acme.sh 时用通配符域名拼出来的 admin@*.xxx，
+        # Let's Encrypt 直接拒 invalidContact（400）。随机部分用 secrets.token_hex(8) 真随机。
         issue_cmd = [acme, "--issue", "-d", domain, "-k", "ec-256", "--server", "letsencrypt",
                      "--accountemail", _acme_mail]
         if occupied:
@@ -773,51 +834,62 @@ def _run_cert_issue(job_id: str, domain: str, apply_nodes: list) -> None:
                              "acme.sh 签发失败；现有证书未动" + (f"（{hint.splitlines()[0]}）" if hint else ""),
                              (hint + "\n" if hint else "") + "acme.sh 输出（末尾）：\n" + "\n".join(tail))
             return
-        # ⑤ --installcert 到 lgw-box tls 目录（与 shell 同款落点），并保证续期钩子存在
-        _cert_issue_step(job_id, "安装证书", "签发成功，正在安装证书到面板…")
-        _ensure_reload_cert_hook()
-        crt_p, key_p = tls_dir / f"{domain}.crt", tls_dir / f"{domain}.key"
-        try:
-            r = subprocess.run([acme, "--installcert", "-d", domain,
-                                "--fullchainpath", str(crt_p), "--keypath", str(key_p), "--ecc",
-                                "--reloadcmd", str(AGENT_BASE / "reload-cert.sh")],
-                               capture_output=True, text=True, timeout=60, env=env)
-        except subprocess.TimeoutExpired:
-            _cert_issue_fail(job_id, "安装超时", "安装证书超过 60 秒未返回；证书文件可能已签发，现有面板证书未动",
-                             "请到证书页用方式 A 填入已签发的证书路径重试，或重新申请。")
-            return
-        if r.returncode != 0 or not crt_p.is_file() or not key_p.is_file():
-            tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-8:]
-            _cert_issue_fail(job_id, "安装失败", "证书已签发但安装到 tls 目录失败；现有面板证书未动",
-                             "acme.sh --installcert 输出（末尾）：\n" + "\n".join(tail))
-            return
-        try:
-            os.chmod(key_p, 0o600)
-        except Exception:
-            pass
-        ok_c, info_c = _check_cert_key_pair(str(crt_p), str(key_p))
-        if not ok_c:
-            _cert_issue_fail(job_id, "安装失败", "新证书校验未通过；现有面板证书未动",
-                             info_c.get("error", ""))
-            return
-        # ⑥ 应用到面板（复用现有逻辑：配对校验 + 热加载 + 可选同步到节点）
-        _cert_issue_step(job_id, "应用到面板", "正在把新证书应用到面板…")
-        with _CONFIG_LOCK:
-            ok, msg = verify_and_apply_cert({"mode": "path", "cert_path": str(crt_p),
-                                             "key_path": str(key_p), "apply_nodes": apply_nodes})
-        if not ok:
-            _cert_issue_fail(job_id, "应用失败", f"新证书已签发到 {crt_p}，但应用到面板失败：{msg}",
-                             "面板仍用旧证书；可到证书页用方式 A 填入该路径手动应用。")
-            return
-        with _CERT_ISSUE_LOCK:
-            job = _CERT_ISSUE_JOBS.get(job_id)
-            if job:
-                job.update({"status": "done", "step": "完成",
-                            "message": f"已申请并应用：{domain}（到期 {info_c.get('expires', '-')}）",
-                            "detail": msg, "expires": info_c.get("expires")})
-        audit_log("cert-issue", f"域名 {domain} 自动签发并应用成功", "")
+        # ⑤⑥ 安装证书并应用到面板（与 DNS-01 分支共用同一 helper）
+        _cert_issue_install(job_id, domain, apply_nodes, acme)
+        return
     except Exception as exc:
         _cert_issue_fail(job_id, "异常", f"签发过程出现异常：{exc}；现有证书未动", "")
+
+
+def _cert_issue_install(job_id: str, domain: str, apply_nodes: list, acme: str) -> None:
+    """签发成功后的通用收尾：--installcert 到 lgw-box tls 目录 → 校验 → 应用到面板。
+    DNS-01 与 HTTP-01 两个分支共用；任何一步失败都不动现有面板证书。"""
+    tls_dir = AGENT_BASE / "tls"
+    tls_dir.mkdir(parents=True, exist_ok=True)
+    env = dict(os.environ)
+    env["HOME"] = str(Path.home())
+    _cert_issue_step(job_id, "安装证书", "签发成功，正在安装证书到面板…")
+    _ensure_reload_cert_hook()
+    crt_p, key_p = tls_dir / f"{domain}.crt", tls_dir / f"{domain}.key"
+    try:
+        r = subprocess.run([acme, "--installcert", "-d", domain,
+                            "--fullchainpath", str(crt_p), "--keypath", str(key_p), "--ecc",
+                            "--reloadcmd", str(AGENT_BASE / "reload-cert.sh")],
+                           capture_output=True, text=True, timeout=60, env=env)
+    except subprocess.TimeoutExpired:
+        _cert_issue_fail(job_id, "安装超时", "安装证书超过 60 秒未返回；证书文件可能已签发，现有面板证书未动",
+                         "请到证书页用方式 A 填入已签发的证书路径重试，或重新申请。")
+        return
+    if r.returncode != 0 or not crt_p.is_file() or not key_p.is_file():
+        tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip().splitlines()[-8:]
+        _cert_issue_fail(job_id, "安装失败", "证书已签发但安装到 tls 目录失败；现有面板证书未动",
+                         "acme.sh --installcert 输出（末尾）：\n" + "\n".join(tail))
+        return
+    try:
+        os.chmod(key_p, 0o600)
+    except Exception:
+        pass
+    ok_c, info_c = _check_cert_key_pair(str(crt_p), str(key_p))
+    if not ok_c:
+        _cert_issue_fail(job_id, "安装失败", "新证书校验未通过；现有面板证书未动",
+                         info_c.get("error", ""))
+        return
+    # 应用到面板（复用现有逻辑：配对校验 + 热加载 + 可选同步到节点）
+    _cert_issue_step(job_id, "应用到面板", "正在把新证书应用到面板…")
+    with _CONFIG_LOCK:
+        ok, msg = verify_and_apply_cert({"mode": "path", "cert_path": str(crt_p),
+                                         "key_path": str(key_p), "apply_nodes": apply_nodes})
+    if not ok:
+        _cert_issue_fail(job_id, "应用失败", f"新证书已签发到 {crt_p}，但应用到面板失败：{msg}",
+                         "面板仍用旧证书；可到证书页用方式 A 填入该路径手动应用。")
+        return
+    with _CERT_ISSUE_LOCK:
+        job = _CERT_ISSUE_JOBS.get(job_id)
+        if job:
+            job.update({"status": "done", "step": "完成",
+                        "message": f"已申请并应用：{domain}（到期 {info_c.get('expires', '-')}）",
+                        "detail": msg, "expires": info_c.get("expires")})
+    audit_log("cert-issue", f"域名 {domain} 自动签发并应用成功", "")
 
 
 def _password_weak(pwd: str) -> str:
@@ -4493,14 +4565,16 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div class="guide-grid" style="margin-top:12px;">
         <div class="guide-box">
           <h3>自动申请证书（填域名，一键签发并应用）</h3>
-          <p style="margin-bottom:8px;">填一个已解析到本机的域名，面板自动用 acme.sh 向 Let's Encrypt 申请（单域名 HTTP-01）：</p>
+          <p style="margin-bottom:8px;">填一个域名，面板自动用 acme.sh 向 Let's Encrypt 申请并应用：</p>
           <div style="display:flex;flex-direction:column;gap:8px;">
-            <label class="fld"><span class="fld-t">域名（须已解析到本机）</span><input id="issueDomainIn" placeholder="域名，如 sub.example.com"></label>
+            <label class="fld"><span class="fld-t">域名（单域名如 sub.example.com，或通配符 *.example.com）</span><input id="issueDomainIn" placeholder="域名，如 sub.example.com 或 *.example.com"></label>
+            <label class="fld"><span class="fld-t">Cloudflare API Token（可选，填了走 DNS-01 验证）</span><input id="issueCfTokenIn" type="password" placeholder="Cloudflare API Token，留空走 HTTP-01" autocomplete="off"></label>
+            <label class="fld"><span class="fld-t">注册邮箱（可选，Let's Encrypt 账号邮箱）</span><input id="issueEmailIn" placeholder="邮箱，如 you@example.com，留空用随机邮箱"></label>
             <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
               <button class="b-pri" data-act="issue-cert" id="issueCertBtn">自动申请并应用</button>
               <span id="issueStatus" style="font-size:12px;color:var(--sub);"></span>
             </div>
-            <div style="font-size:12px;color:var(--sub);line-height:1.7;">要求：域名 A 记录已指到本机公网 IP；云安全组放行 TCP 80；本机已装 acme.sh（未装时点按钮会提示安装方法）。80 端口空闲时用 standalone，80 被 Caddy 等占用时改用 webroot（挑战文件写到 /etc/lgw-box/acme-webroot，需 80 端口的服务能 serve 该目录，否则签发会失败并给出 Caddy 配置）。通配符证书（*.example.com）不能走 HTTP-01，请用终端 lgw 菜单 → 申请自有域名证书 → Cloudflare DNS API 验证。签发失败不改动现有证书。</div>
+            <div style="font-size:12px;color:var(--sub);line-height:1.7;">两种验证方式：<b>HTTP-01</b>（不填 Token）：域名 A 记录须指到本机公网 IP，云安全组放行 TCP 80；80 端口空闲走 standalone、被占走 webroot（挑战文件写到 /etc/lgw-box/acme-webroot，需 80 端口的服务能 serve 该目录）。<b>DNS-01</b>（填 Cloudflare API Token，需 Zone:DNS:Edit 权限）：域名须托管在 Cloudflare，无需开 80 端口，支持通配符证书（*.example.com）。注册邮箱留空时用随机邮箱（lgw-随机串@域名），填了就用你填的。Token 只在本次签发时传给 acme.sh，面板不另存。签发失败不改动现有证书。</div>
           </div>
         </div>
         <div class="guide-box">
@@ -4747,13 +4821,15 @@ async function resetSelfCert(){
 async function issueCert(){
   const domain=document.getElementById('issueDomainIn').value.trim();
   if(!domain)return msg('请先填写要申请证书的域名');
+  const cf_token=(document.getElementById('issueCfTokenIn').value||'').trim();
+  const email=(document.getElementById('issueEmailIn').value||'').trim();
   const btn=document.getElementById('issueCertBtn');
   const st=document.getElementById('issueStatus');
   btn.disabled=true;
   st.textContent='正在启动签发任务…';
   let jobId='';
   try{
-    const r=await req('/api/cert/issue',{method:'POST',body:JSON.stringify({domain,apply_nodes:selectedCertNodes()})});
+    const r=await req('/api/cert/issue',{method:'POST',body:JSON.stringify({domain,cf_token,email,apply_nodes:selectedCertNodes()})});
     if(!r.ok){msg(r.error||'启动失败');st.textContent=r.error||'启动失败';btn.disabled=false;return;}
     jobId=r.job_id;
     const t0=Date.now();
@@ -5799,9 +5875,12 @@ class Handler(BaseHTTPRequestHandler):
 
         if self.path == "/api/cert/issue":
             b = self.body_json()
-            ok, res = start_cert_issue(b.get("domain", ""), b.get("apply_nodes") or [])
+            ok, res = start_cert_issue(b.get("domain", ""), b.get("apply_nodes") or [],
+                                       b.get("cf_token", "") or "", b.get("email", "") or "")
             if ok:
-                audit_log("cert-issue-start", f"域名 {b.get('domain', '')} 开始自动签发", ip)
+                # 注意：审计日志只记域名与验证方式，绝不记 Token/邮箱值
+                _mode = "DNS-01" if (b.get("cf_token") or "").strip() else "HTTP-01"
+                audit_log("cert-issue-start", f"域名 {b.get('domain', '')} 开始自动签发（{_mode}）", ip)
                 return self.reply_json(200, {"ok": True, "job_id": res, "message": "签发任务已启动"})
             return self.reply_json(400, {"ok": False, "error": res})
 
