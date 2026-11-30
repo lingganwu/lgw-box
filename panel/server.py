@@ -456,6 +456,26 @@ def verify_and_apply_cert(payload: dict) -> tuple[bool, str]:
     return True, msg
 
 
+def apply_current_cert_to_nodes(apply_nodes: list) -> tuple[bool, str]:
+    """把面板当前正在用的证书直接应用到勾选的节点（不用重新填路径）。
+    证书源取面板自身的 CERT_FILE/KEY_FILE（面板副本）。返回 (ok, 消息)。"""
+    if not apply_nodes:
+        return False, "请先勾选要应用证书的节点"
+    if not CERT_FILE.is_file() or not KEY_FILE.is_file():
+        return False, "面板当前没有证书文件，无法应用到节点"
+    ok_c, info_c = _check_cert_key_pair(str(CERT_FILE), str(KEY_FILE))
+    if not ok_c:
+        return False, f"面板当前证书校验未通过：{info_c.get('error', '')}"
+    node_msg = _apply_cert_to_nodes(list(apply_nodes), str(CERT_FILE), str(KEY_FILE))
+    domains = _cert_domains(str(CERT_FILE))
+    dom = domains[0] if domains else "当前证书"
+    # _apply_cert_to_nodes 成功时以“已同步应用到”开头；其余（节点未改/应用失败/
+    # 重启失败回滚/异常回滚）都是没改成，按失败返回，避免前端误报成功。
+    if not node_msg.startswith("已同步应用到"):
+        return False, f"{dom}：{node_msg}"
+    return True, f"已把当前面板证书（{dom}，到期 {info_c.get('expires', '-')}）应用到节点：{node_msg}"
+
+
 # ---- 证书自动申请与自动发现（2026-11-30，老板要求）----
 # 功能 1：填域名自动申请（HTTP-01，单域名；通配符需 DNS-01，走 lgw 菜单 + Cloudflare Token）。
 # 功能 2：方式 A 自动发现服务器上已签发的证书并填入路径。
@@ -4558,9 +4578,13 @@ details summary{cursor:pointer;font-weight:600;font-size:15px;user-select:none;}
       <div style="margin-top:12px;font-size:13px;">
         <label style="display:flex;gap:8px;align-items:flex-start;cursor:pointer;">
           <input type="checkbox" id="applyNodesChk" style="width:auto;margin-top:3px;">
-          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置；Reality 节点不参与，其 server_name 是握手目标站；无 TLS 的协议（如 Shadowsocks-2022）也不参与，其传输不走 TLS，换证书没有意义）<br><span style="color:var(--sub);font-size:12px;">不勾选时换证书仅对网页面板生效，节点配置完全不动。</span></span>
+          <span>同时应用到以下节点（把对应节点的 server_name 与证书路径一起改掉并重建配置；Reality 节点不参与，其 server_name 是握手目标站；无 TLS 的协议（如 Shadowsocks-2022）也不参与，其传输不走 TLS，换证书没有意义）<br><span style="color:var(--sub);font-size:12px;">不勾选时换证书仅对网页面板生效，节点配置完全不动。勾选只对下面三种方式（自动申请 / 方式 A / 方式 B）点按钮那一刻生效；证书已经在面板上了、只想补勾节点时，点下面的“把当前面板证书应用到勾选的节点”。</span></span>
         </label>
         <div id="certNodeList" style="display:flex;gap:14px;flex-wrap:wrap;margin:8px 0 0 26px;"></div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:10px 0 0 26px;">
+          <button class="b-sec" data-act="apply-cert-nodes" id="applyCertNodesBtn">把当前面板证书应用到勾选的节点</button>
+          <span id="applyNodesStatus" style="font-size:12px;color:var(--sub);"></span>
+        </div>
       </div>
       <div class="guide-grid" style="margin-top:12px;">
         <div class="guide-box">
@@ -4786,6 +4810,22 @@ function readLocalFile(input,targetId){
 function selectedCertNodes(){
   if(!document.getElementById('applyNodesChk').checked)return [];
   return [...document.querySelectorAll('.certNodeCb:checked')].map(e=>e.value);
+}
+// 把面板当前证书直接应用到勾选的节点（不用重新填路径）：证书已在面板上时用
+async function applyCertToNodes(){
+  const nodes=selectedCertNodes();
+  const st=document.getElementById('applyNodesStatus');
+  const btn=document.getElementById('applyCertNodesBtn');
+  if(!document.getElementById('applyNodesChk').checked){msg('请先勾选上方的“同时应用到以下节点”，再勾要应用的节点');return;}
+  if(!nodes.length){msg('请先勾选至少一个要应用证书的节点');return;}
+  btn.disabled=true;
+  st.textContent='正在应用到节点…';
+  try{
+    const r=await req('/api/cert/apply-nodes',{method:'POST',body:JSON.stringify({apply_nodes:nodes})});
+    if(r.ok){msg(r.message);st.textContent='✅ '+r.message;refresh();}
+    else{msg(r.error||'应用失败');st.textContent='❌ '+(r.error||'应用失败');}
+  }catch(e){st.textContent='请求失败：'+e.message;}
+  btn.disabled=false;
 }
 async function applyCertPath(){
   const cert_path=document.getElementById('certPathIn').value.trim();
@@ -5518,6 +5558,7 @@ document.addEventListener('click', async e=>{
   else if(act==='toggle-mode')togglePanelMode();
   else if(act==='apply-cert-path')applyCertPath();
   else if(act==='apply-cert-pem')applyCertPem();
+  else if(act==='apply-cert-nodes')applyCertToNodes();
   else if(act==='reset-self-cert')resetSelfCert();
   else if(act==='issue-cert')issueCert();
   else if(act==='quick-create')quickCreate(el.dataset.proto);
@@ -5871,6 +5912,14 @@ class Handler(BaseHTTPRequestHandler):
             with _CONFIG_LOCK:
                 ok, msg = verify_and_apply_cert(b)
             audit_log("cert-update", f"mode={b.get('mode')} ok={ok}: {msg}", ip)
+            return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
+
+        if self.path == "/api/cert/apply-nodes":
+            b = self.body_json()
+            nodes = b.get("apply_nodes") or []
+            with _CONFIG_LOCK:
+                ok, msg = apply_current_cert_to_nodes(nodes)
+            audit_log("cert-apply-nodes", f"nodes={len(nodes)} ok={ok}: {msg}", ip)
             return self.reply_json(200 if ok else 400, {"ok": ok, "message": msg, "error": msg})
 
         if self.path == "/api/cert/issue":
