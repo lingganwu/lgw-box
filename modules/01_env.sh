@@ -361,10 +361,42 @@ issue_acme_domain_cert() {
         local email_domain="${domain#\*.}"
         local rand_hex
         rand_hex="$(openssl rand -hex 8 2>/dev/null || head -c 8 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-        if ! curl -fsSL https://get.acme.sh | sh -s email="lgw-${rand_hex}@${email_domain}" >/dev/null 2>&1; then
-            msg_err "安装 acme.sh 失败，请检查服务器访问 get.acme.sh 的网络。"
+        # P1-3（T20261130-027）：不再 curl|sh 裸装 get.acme.sh。改走 codeload 拉取
+        # 固定版本 acme.sh 3.1.7（commit 5567d7fe7298fd37aca53194885ba444c6678669，
+        # 2026-11-19），按 commit SHA 校验 tarball 顶层目录（与 P1-1 同款绑定），
+        # 再本地执行 --install；失败即停。git 不在基础工具集里，故不用 git clone。
+        local acme_tag="3.1.7"
+        local acme_sha="5567d7fe7298fd37aca53194885ba444c6678669"
+        local acme_tmp acme_tgz acme_top
+        acme_tmp="$(mktemp -d "/tmp/lgw-box-acme-XXXXXX")"
+        if [[ -z "${acme_tmp}" || ! -d "${acme_tmp}" ]]; then
+            msg_err "创建临时目录失败。"
             return 1
         fi
+        acme_tgz="${acme_tmp}/acme.sh.tar.gz"
+        if ! curl -fsSL "$(github_url "https://codeload.github.com/acmesh-official/acme.sh/tar.gz/${acme_sha}")" -o "${acme_tgz}"; then
+            msg_err "下载 acme.sh ${acme_tag} 失败，请检查服务器访问 GitHub 的网络。"
+            rm -rf "${acme_tmp}"
+            return 1
+        fi
+        acme_top="$(tar -tzf "${acme_tgz}" 2>/dev/null | head -n 1 || true)"
+        if [[ "${acme_top}" != "acme.sh-${acme_sha}/" ]]; then
+            msg_err "acme.sh 安装包校验失败：tarball 顶层目录不是 acme.sh-${acme_sha}/（实际 ${acme_top:-空}），已停止安装。"
+            rm -rf "${acme_tmp}"
+            return 1
+        fi
+        if ! tar -xzf "${acme_tgz}" -C "${acme_tmp}" --strip-components=1; then
+            msg_err "解压 acme.sh 失败，安装包可能已损坏。"
+            rm -rf "${acme_tmp}"
+            return 1
+        fi
+        if ! (cd "${acme_tmp}" && ./acme.sh --install --accountemail "lgw-${rand_hex}@${email_domain}" >"${acme_tmp}/install.log" 2>&1); then
+            msg_err "安装 acme.sh 失败："
+            tail -n 10 "${acme_tmp}/install.log" 2>/dev/null || true
+            rm -rf "${acme_tmp}"
+            return 1
+        fi
+        rm -rf "${acme_tmp}"
     fi
 
     echo " 1) 80 端口 HTTP 验证 (需云安全组放行 TCP 80 端口且关闭 CF 小云朵)"

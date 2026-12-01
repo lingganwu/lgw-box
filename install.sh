@@ -73,17 +73,40 @@ bootstrap_if_needed() {
             elif command -v yum >/dev/null 2>&1; then yum install -y curl tar ca-certificates >/dev/null
             elif command -v apk >/dev/null 2>&1; then apk add --no-cache curl tar ca-certificates >/dev/null; fi
         fi
-        # #6: 下载失败即停，不继续执行空菜单；失败提示给出镜像出路（#37）
-        if ! curl -fsSL "$(github_url "https://codeload.github.com/${REPO_SLUG}/tar.gz/refs/heads/${REPO_BRANCH}")" | tar -xz -C "${INSTALL_HOME}" --strip-components=1; then
-            echo "错误：下载 lgw-box 组件失败，请检查服务器访问 GitHub 的网络。" >&2
-            echo "国内 VPS 可设置镜像后重试，例如：export GH_PROXY=https://ghproxy.com" >&2
+        # P1-1（T20261130-027）：首次拉取先验后装。先向 API 取分支 HEAD 的 commit SHA，
+        # 按该 SHA 拉取 codeload tarball，解压前核对顶层目录名是 <仓库名>-<SHA>
+        # （codeload 生成规则），对不上即拒绝；tar -tzf 同时校验 gzip CRC。
+        # 拿不到 SHA 时不装（不静默装未校验的包）。
+        local _sha _tarball _top_dir _repo_name
+        _sha="$(curl -fsSL "$(github_url "https://api.github.com/repos/${REPO_SLUG}/commits/heads/${REPO_BRANCH}")" 2>/dev/null | grep -o '"sha": "[a-f0-9]*"' | head -n 1 | cut -d'"' -f4 || true)"
+        if [[ -z "${_sha}" ]]; then
+            echo "错误：无法获取上游 commit SHA，无法校验安装包，已停止安装。" >&2
             exit 1
         fi
+        _repo_name="${REPO_SLUG##*/}"
+        _tarball="${INSTALL_HOME}/lgw-box.tar.gz"
+        # #6: 下载失败即停，不继续执行空菜单；失败提示给出镜像出路（#37）
+        if ! curl -fsSL "$(github_url "https://codeload.github.com/${REPO_SLUG}/tar.gz/${_sha}")" -o "${_tarball}"; then
+            echo "错误：下载 lgw-box 组件失败，请检查服务器访问 GitHub 的网络。" >&2
+            echo "国内 VPS 可设置镜像后重试，例如：export GH_PROXY=https://ghproxy.com" >&2
+            rm -f "${_tarball}"
+            exit 1
+        fi
+        _top_dir="$(tar -tzf "${_tarball}" 2>/dev/null | head -n 1 || true)"
+        if [[ "${_top_dir}" != "${_repo_name}-${_sha}/" ]]; then
+            echo "错误：安装包校验失败：tarball 顶层目录不是 ${_repo_name}-${_sha}/（实际 ${_top_dir:-空}），与 API 公布的 commit 不符，已停止安装。" >&2
+            rm -f "${_tarball}"
+            exit 1
+        fi
+        if ! tar -xzf "${_tarball}" -C "${INSTALL_HOME}" --strip-components=1; then
+            echo "错误：安装包解压失败，安装包可能已损坏。" >&2
+            rm -f "${_tarball}"
+            exit 1
+        fi
+        rm -f "${_tarball}"
         chmod 755 "${INSTALL_HOME}/install.sh" "${INSTALL_HOME}"/modules/*.sh "${INSTALL_HOME}/panel/server.py"
-        # #44: 首次安装写版本文件（commit sha 尽力而为，拿不到就写 unknown）
-        local _sha
-        _sha="$(curl -fsSL "$(github_url "https://api.github.com/repos/${REPO_SLUG}/commits/heads/${REPO_BRANCH}")" 2>/dev/null | grep -o '"sha": "[a-f0-9]*"' | head -n 1 | cut -d'"' -f4 || true)"
-        printf '%s %s\n' "${_sha:-unknown}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${INSTALL_HOME}/.version" 2>/dev/null || true
+        # #44: 首次安装写版本文件（commit sha 是上面已校验的 SHA）
+        printf '%s %s\n' "${_sha}" "$(date '+%Y-%m-%d %H:%M:%S')" > "${INSTALL_HOME}/.version" 2>/dev/null || true
         touch "${INSTALL_HOME}/.first-run"
     fi
     ln -sf "${INSTALL_HOME}/install.sh" /usr/bin/lgw 2>/dev/null || true

@@ -48,29 +48,48 @@ install_or_upgrade_singbox() {
         rm -rf "${tmp_d}"
         return 1
     fi
-    # #1: SHA256 校验——从 release assets 里找 checksums/sha256 文件对照
-    local sum_asset sum_url expect_sum actual_sum
+    # P0-3/P1-2（T20261130-027）：校验策略统一为三级，失败即停、绝不无校验安装。
+    # 1) release assets 里的 checksums/sha256 文件（官方若恢复发布）；
+    # 2) GitHub release API 自带的 asset digest 字段（"sha256:..."，实测 v1.14.6
+    #    的 linux-amd64 包自带）；3) 两者都没有 → 明确报错拒绝安装。
+    # （旧逻辑在 1) 缺失时只警告后继续装；checksums.txt 停发后等于长期无校验安装。）
+    local sum_asset sum_url expect_sum actual_sum verified sb_digest
+    verified=0
+    actual_sum="$(sha256sum "${tmp_tgz}" | awk '{print $1}')"
+    sb_digest="$(echo "${rel_json}" | jq -r --arg f "sing-box-${ver}-${SB_ARCH}.tar.gz" '.assets[]? | select(.name == $f) | .digest // empty' 2>/dev/null | head -n 1 || true)"
     sum_asset="$(echo "${rel_json}" | jq -r '.assets[]? | select(.name | test("checksum|sha256"; "i")) | .name' 2>/dev/null | head -n 1 || true)"
     if [[ -n "${sum_asset}" ]]; then
         sum_url="$(github_url "https://github.com/SagerNet/sing-box/releases/download/${tag}/${sum_asset}")"
         if curl -fsSL "${sum_url}" -o "${tmp_d}/checksums.txt" 2>/dev/null; then
             expect_sum="$(grep -F "sing-box-${ver}-${SB_ARCH}.tar.gz" "${tmp_d}/checksums.txt" 2>/dev/null | awk '{print $1}' | head -n 1 || true)"
             if [[ -n "${expect_sum}" ]]; then
-                actual_sum="$(sha256sum "${tmp_tgz}" | awk '{print $1}')"
                 if [[ "${actual_sum}" != "${expect_sum}" ]]; then
                     msg_err "sing-box 二进制 SHA256 校验失败！期望 ${expect_sum}，实际 ${actual_sum}，已停止安装。"
                     rm -rf "${tmp_d}"
                     return 1
                 fi
-                msg_ok " ---> SHA256 校验通过。"
-            else
-                msg_warn "checksums 文件中没有本架构的记录，跳过校验。"
+                msg_ok " ---> SHA256 校验通过（官方 checksums 文件）。"
+                verified=1
             fi
-        else
-            msg_warn "未获取到官方 checksums 文件，跳过 SHA256 校验（请确认网络可达 GitHub）。"
         fi
-    else
-        msg_warn "该 release 未提供 checksums 文件，跳过 SHA256 校验。"
+    fi
+    if [[ "${verified}" -eq 0 && -n "${sb_digest}" ]]; then
+        # digest 形如 sha256:<hex>；非 sha256 算法暂无法比对，落到下面的拒绝分支
+        if [[ "${sb_digest}" == sha256:* ]]; then
+            if [[ "${actual_sum}" == "${sb_digest#sha256:}" ]]; then
+                msg_ok " ---> SHA256 校验通过（GitHub release API asset digest）。"
+                verified=1
+            else
+                msg_err "sing-box 二进制 SHA256 校验失败！期望 ${sb_digest#sha256:}（GitHub release API），实际 ${actual_sum}，已停止安装。"
+                rm -rf "${tmp_d}"
+                return 1
+            fi
+        fi
+    fi
+    if [[ "${verified}" -eq 0 ]]; then
+        msg_err "无法校验 sing-box 安装包完整性：官方 release 既未提供 checksums 文件，release API 也未返回该安装包的 sha256 digest，已拒绝安装（请稍后重试或检查 GitHub 访问）。"
+        rm -rf "${tmp_d}"
+        return 1
     fi
     mkdir -p "${SB_DIR}" || { msg_err "创建目录 ${SB_DIR} 失败"; rm -rf "${tmp_d}"; return 1; }
     if ! tar -xzf "${tmp_tgz}" -C "${tmp_d}"; then

@@ -262,10 +262,35 @@ update_lgw_box_suite() {
         rm -rf "${tmp_d}"
         return 0
     fi
+    # P1-1（T20261130-027）：更新包先验后装，失败即停。codeload tarball 没有官方公布的
+    # SHA256，改用 API 公布的 commit SHA 绑定：按 new_sha 拉取，解压前核对 tarball
+    # 顶层目录名必须是 <仓库名>-<new_sha>（codeload 生成规则），对不上即拒绝；
+    # tar -tzf 同时校验 gzip CRC。拿不到 new_sha 时不更新（不静默装未校验的包）。
+    # （仓库目前不发 GitHub Release，release 资产 digest 暂无从取用；切 release
+    #  后可再升级为 asset digest 校验。）
+    if [[ -z "${new_sha}" ]]; then
+        msg_err " ---> 无法获取上游 commit SHA，无法校验更新包，已停止更新。"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    local _repo_name _tarball _top_dir
+    _repo_name="${slug##*/}"
+    _tarball="${tmp_d}/lgw-box.tar.gz"
     # #37: 下载走镜像前缀，失败提示给出镜像出路
-    if ! curl -fsSL "$(github_url "https://codeload.github.com/${slug}/tar.gz/refs/heads/${branch}")" | tar -xz -C "${tmp_d}" --strip-components=1; then
+    if ! curl -fsSL "$(github_url "https://codeload.github.com/${slug}/tar.gz/${new_sha}")" -o "${_tarball}"; then
         msg_err " ---> 拉取更新失败，请检查服务器访问 GitHub 的网络连接。"
         msg_warn "国内 VPS 可设置镜像后重试，例如：export GH_PROXY=https://ghproxy.com"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    _top_dir="$(tar -tzf "${_tarball}" 2>/dev/null | head -n 1 || true)"
+    if [[ "${_top_dir}" != "${_repo_name}-${new_sha}/" ]]; then
+        msg_err " ---> 更新包校验失败：tarball 顶层目录不是 ${_repo_name}-${new_sha}/（实际 ${_top_dir:-空}），与 API 公布的 commit 不符，已停止更新。"
+        rm -rf "${tmp_d}"
+        return 1
+    fi
+    if ! tar -xzf "${_tarball}" -C "${tmp_d}" --strip-components=1; then
+        msg_err " ---> 更新包解压失败，安装包可能已损坏，已停止更新。"
         rm -rf "${tmp_d}"
         return 1
     fi

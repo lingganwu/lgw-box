@@ -34,8 +34,6 @@ import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-import urllib.parse
-import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -1178,9 +1176,27 @@ def _atomic_write(path: Path, data: bytes, mode: int = 0o600) -> None:
     tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}.{secrets.token_hex(4)}")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
+        # T20261130-027 实测：os.write() 只调一次且不看返回值时，磁盘写满会静默
+        # 截断（/tmp tmpfs 写满时 81MB 二进制只落盘 74MB，仍返回成功，装出的
+        # sing-box 一跑就段错误）。必须循环写满，写不满/写出 0 字节即报错，
+        # 失败时删掉临时文件、不把残文件 replace 上去。
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            if n == 0:
+                raise OSError("写入失败：write 返回 0 字节（磁盘可能已满）")
+            view = view[n:]
+    except BaseException:
+        try:
+            os.close(fd)
+        except Exception:
+            pass
+        try:
+            os.unlink(tmp)
+        except Exception:
+            pass
+        raise
+    os.close(fd)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
 
@@ -1673,7 +1689,6 @@ def ensure_singbox_installed() -> tuple[bool, str]:
             rel = json.loads(resp.read().decode("utf-8"))
         tag = rel["tag_name"]
         url = f"https://github.com/SagerNet/sing-box/releases/download/{tag}/sing-box-{tag.lstrip('v')}-{arch}.tar.gz"
-        _sb_warn = None
 
         with tempfile.TemporaryDirectory() as tmpd:
             tgz = Path(tmpd) / "sb.tar.gz"
@@ -1685,16 +1700,22 @@ def ensure_singbox_installed() -> tuple[bool, str]:
                 return False, f"sing-box 安装包大小异常（{len(data)} 字节），已拒绝安装"
             tgz.write_bytes(data)
             fname = f"sing-box-{tag.lstrip('v')}-{arch}.tar.gz"
-            # H1（副总监）：官方 release 不再发 checksums.txt（404），硬编码它等于新机
-            # 100% 装不上。照抄 shell（02_singbox.sh:47-73）：从 release assets 里按
-            # checksum|sha256 正则找校验文件；找到了就校验（对不上硬失败），找不到/
-            # 下载失败/无本架构记录就警告后继续安装；始终保留 HTTPS + 包大小 + ELF 头校验。
+            # P0-3（T20261130-027）：校验策略统一为三级，失败即停、绝不无校验安装。
+            # 1) release assets 里的 checksums/sha256 文件（官方若恢复发布）；
+            # 2) GitHub release API 自带的 asset digest 字段（"sha256:..."，实测 v1.14.6
+            #    的 linux-amd64 包自带）；3) 两者都没有 → 明确报错拒绝安装。
+            # （H1 时 checksums.txt 已停发，旧逻辑在 1) 缺失时只警告后继续装，
+            #  等于长期无校验安装；digest 是现在唯一可用的官方校验值。）
+            got_sum = hashlib.sha256(data).hexdigest()
+            verified = False
             sum_name = None
+            asset_digest = None
             for a in (rel.get("assets") or []):
                 nm = (a or {}).get("name") or ""
-                if re.search(r"checksum|sha256", nm, re.I):
+                if nm == fname:
+                    asset_digest = (a or {}).get("digest") or ""
+                if sum_name is None and re.search(r"checksum|sha256", nm, re.I):
                     sum_name = nm
-                    break
             if sum_name:
                 try:
                     req_chk = urllib.request.Request(
@@ -1703,7 +1724,7 @@ def ensure_singbox_installed() -> tuple[bool, str]:
                     with urllib.request.urlopen(req_chk, timeout=15) as resp:
                         checksums = resp.read().decode("utf-8", errors="ignore")
                 except Exception:
-                    _sb_warn = "未获取到官方校验文件，跳过 SHA256 校验"
+                    pass
                 else:
                     want = None
                     for ln in checksums.splitlines():
@@ -1712,13 +1733,21 @@ def ensure_singbox_installed() -> tuple[bool, str]:
                             want = parts[0].strip().lower()
                             break
                     if want:
-                        got = hashlib.sha256(data).hexdigest()
-                        if not hmac.compare_digest(got, want):
-                            return False, "sing-box 安装包 SHA256 校验失败，已拒绝安装"
+                        if not hmac.compare_digest(got_sum, want):
+                            return False, "sing-box 安装包 SHA256 校验失败（与官方 checksums 文件不符），已拒绝安装"
+                        verified = True
+            if not verified and asset_digest:
+                want = asset_digest.strip().lower()
+                if want.startswith("sha256:"):
+                    if hmac.compare_digest(got_sum, want[len("sha256:"):]):
+                        verified = True
                     else:
-                        _sb_warn = "校验文件中没有本架构的记录，跳过 SHA256 校验"
-            else:
-                _sb_warn = "该 release 未提供校验文件，跳过 SHA256 校验"
+                        return False, "sing-box 安装包 SHA256 校验失败（与 GitHub release API 的 asset digest 不符），已拒绝安装"
+                # 非 sha256 的 digest（如 sha512）暂无法比对：不视为“已校验”，
+                # 落到下面的“无法校验”分支拒绝安装，不静默放行。
+            if not verified:
+                return False, ("无法校验 sing-box 安装包完整性：官方 release 既未提供 checksums 文件，"
+                               "release API 也未返回该安装包的 sha256 digest，已拒绝安装（请稍后重试或检查 GitHub 访问）")
             bin_data = None
             with tarfile.open(tgz, "r:gz") as tf:
                 for m in tf.getmembers():
@@ -1733,6 +1762,26 @@ def ensure_singbox_installed() -> tuple[bool, str]:
             if not bin_data.startswith(b"\x7fELF"):
                 return False, "sing-box 二进制不是 ELF 可执行文件，已拒绝安装"
             _atomic_write(SB_BIN, bin_data, 0o755)
+            # T20261130-027 实测：只验 tarball 不验落盘二进制不够——/tmp 写满时
+            # 落盘曾静默截断（74MB/81MB），装完一跑就段错误。落盘后按大小 +
+            # SHA256 再验一次，对不上就删残文件、报失败，绝不留坏二进制。
+            # 注意：落盘的是解压出的二进制，必须与 bin_data 的哈希比对——
+            # got_sum 是安装包（tarball）的哈希，两者永远不同，错用会导致
+            # 每次安装都在最后一步失败并删掉刚装好的二进制（2026-12-01 实测抓到）。
+            bin_sum = hashlib.sha256(bin_data).hexdigest()
+            try:
+                landed = SB_BIN.stat().st_size
+                landed_sum = hashlib.sha256(SB_BIN.read_bytes()).hexdigest()
+            except Exception as exc:
+                return False, f"sing-box 落盘后校验失败（无法读取已安装的二进制）: {exc}"
+            if landed != len(bin_data) or not hmac.compare_digest(landed_sum, bin_sum):
+                try:
+                    SB_BIN.unlink()
+                except Exception:
+                    pass
+                return False, (f"sing-box 落盘后校验失败：已安装 {landed} 字节、期望 {len(bin_data)} 字节，"
+                               f"SHA256 {landed_sum[:16]}…、期望 {bin_sum[:16]}…"
+                               "（磁盘可能已满），残文件已删除，请清理磁盘后重试")
 
         if not SB_BIN.is_file():
             return False, "解压 sing-box 二进制失败"
@@ -1760,7 +1809,7 @@ def ensure_singbox_installed() -> tuple[bool, str]:
             ).encode("utf-8"), 0o755)
             subprocess.run(["rc-update", "add", "sing-box", "default"], check=False)
 
-        return True, (str(SB_BIN) + "\n注意：sing-box " + _sb_warn + "（二进制未做 SHA256 校验）") if _sb_warn else str(SB_BIN)
+        return True, str(SB_BIN)
     except Exception as exc:
         return False, f"自动下载安装 sing-box 失败: {exc}"
 
